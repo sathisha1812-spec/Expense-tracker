@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Transaction, Budget, Account } from '../types';
+import { Platform, DeviceEventEmitter } from 'react-native';
+import { Transaction, Account, Budget } from '../types';
 import { parseSMS } from '../utils/smsParser';
+import { getDeviceInboxSms, requestSmsPermissions, DeviceSms } from '../utils/smsReader';
 
 interface ExpenseContextType {
   transactions: Transaction[];
@@ -26,6 +28,7 @@ interface ExpenseContextType {
   autoScanEnabled: boolean;
   setAutoScanEnabled: (enabled: boolean) => Promise<void>;
   lastScanTime: string | null;
+  requestDeviceSmsPermissions: () => Promise<boolean>;
 }
 
 const STORAGE_KEYS = {
@@ -33,157 +36,19 @@ const STORAGE_KEYS = {
   ACCOUNTS: '@smart_expense_tracker:accounts_v2',
   CATEGORIES: '@smart_expense_tracker:categories_v2',
   BUDGET: '@smart_expense_tracker:budget_v2',
+  SCANNED_SMS_IDS: '@smart_expense_tracker:scanned_sms_ids_v2',
+  LAST_SCAN_TIME: '@smart_expense_tracker:last_scan_time_v2',
+  AUTO_SCAN_ENABLED: '@smart_expense_tracker:auto_scan_enabled_v2',
 };
 
 const DEFAULT_CATEGORIES = ['Food', 'Shopping', 'Travel', 'Utilities', 'Others', 'Income'];
 
 const DEFAULT_BUDGET: Budget = {
-  monthlyLimit: 50000,
-  categoryLimits: {
-    Food: 10000,
-    Shopping: 15000,
-    Travel: 8000,
-    Utilities: 5000,
-    Others: 12000,
-  },
+  monthlyLimit: 0,
+  categoryLimits: {},
 };
 
-const DEFAULT_ACCOUNTS: Account[] = [
-  {
-    id: 'acct-sbi',
-    name: 'SBI Savings Account',
-    number: '0912',
-    type: 'bank',
-    openingBalance: 25000, // Starting amount
-    totalLimit: 0,
-    color: '#0F52BA', // Dark Blue
-  },
-  {
-    id: 'acct-hdfc-cc',
-    name: 'HDFC Credit Card',
-    number: '4321',
-    type: 'credit_card',
-    openingBalance: 0,
-    totalLimit: 150000, // Credit Limit
-    color: '#1E3F66', // Deep Slate
-  },
-  {
-    id: 'acct-hdfc-savings',
-    name: 'HDFC Savings Account',
-    number: '8504',
-    type: 'bank',
-    openingBalance: 10000, // Starting amount
-    totalLimit: 0,
-    color: '#3B7A57', // Forest Green
-  }
-];
-
-const MOCK_TRANSACTIONS: Transaction[] = [
-  {
-    id: 'mock-1',
-    amount: 350.00,
-    currency: 'INR',
-    merchant: 'Starbucks Coffee',
-    category: 'Food',
-    type: 'debit',
-    date: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(), // 2 hours ago
-    smsBody: 'Your Card ending in x4321 was debited INR 350.00 at STARBUCKS COFFEE on 2026-11-13.',
-    account: 'x4321',
-    accountId: 'acct-hdfc-cc',
-    isManual: false,
-  },
-  {
-    id: 'mock-2',
-    amount: 4500.00,
-    currency: 'INR',
-    merchant: 'Flipkart India',
-    category: 'Shopping',
-    type: 'debit',
-    date: new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString(), // 1 day ago
-    smsBody: 'Txn of INR 4500.00 charged on Card xx0912 at Flipkart India. Details: Retail Purchase.',
-    account: 'x0912',
-    accountId: 'acct-sbi',
-    isManual: false,
-  },
-  {
-    id: 'mock-3',
-    amount: 650.00,
-    currency: 'INR',
-    merchant: 'Uber Rides',
-    category: 'Travel',
-    type: 'debit',
-    date: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(), // 2 days ago
-    smsBody: 'Paid INR 650.00 to Uber Rides on card x4321.',
-    account: 'x4321',
-    accountId: 'acct-hdfc-cc',
-    isManual: false,
-  },
-  {
-    id: 'mock-4',
-    amount: 649.00,
-    currency: 'INR',
-    merchant: 'Netflix India',
-    category: 'Utilities',
-    type: 'debit',
-    date: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString(), // 4 days ago
-    smsBody: 'INR 649.00 debited from Account x0912 for Netflix India subscription payment.',
-    account: 'x0912',
-    accountId: 'acct-sbi',
-    isManual: false,
-  },
-  {
-    id: 'mock-5',
-    amount: 75000.00,
-    currency: 'INR',
-    merchant: 'ACME Corp Payroll',
-    category: 'Income',
-    type: 'credit',
-    date: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(), // 10 days ago
-    smsBody: 'Your Account x0912 has been credited with INR 75000.00 from ACME Corp Payroll.',
-    account: 'x0912',
-    accountId: 'acct-sbi',
-    isManual: false,
-  },
-];
-
-const MOCK_PHONE_INBOX_SMS = [
-  {
-    id: 'msg-phone-1',
-    sender: 'SBI-Alert',
-    body: 'Your A/C ending *0912 is debited by INR 550.00 on 2026-11-13 at Swiggy. Ref 650982.',
-    timestamp: 1794576000000 // Nov 13, 2026
-  },
-  {
-    id: 'msg-phone-2',
-    sender: 'HDFC-Bank',
-    body: 'Txn of INR 1200.00 charged on HDFC CC x4321 at Zara Store on 2026-11-13. Available limit is INR 144300.00.',
-    timestamp: 1794577000000
-  },
-  {
-    id: 'msg-phone-3',
-    sender: 'PAYTM',
-    body: 'Sent INR 150.00 from Paytm Wallet to Chai Tapri on 2026-11-13. Ref 8203.',
-    timestamp: 1794578000000
-  },
-  {
-    id: 'msg-phone-4',
-    sender: 'SBI-Alert',
-    body: 'Your A/C ending *0912 is credited with INR 2000.00 from Uncle Sam on 2026-11-13.',
-    timestamp: 1794579000000
-  },
-  {
-    id: 'msg-phone-5',
-    sender: 'HDFC-Bank',
-    body: 'Dear Customer, your OTP for HDFC login is 901234. Do not share this with anyone.',
-    timestamp: 1794580000000
-  },
-  {
-    id: 'msg-phone-6',
-    sender: 'Airtel',
-    body: 'Your prepaid data balance is running low. Recharge today to stay connected.',
-    timestamp: 1794581000000
-  }
-];
+const DEFAULT_ACCOUNTS: Account[] = [];
 
 const ExpenseContext = createContext<ExpenseContextType | undefined>(undefined);
 
@@ -199,7 +64,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [lastScanTime, setLastScanTime] = useState<string | null>(null);
   const [autoScanEnabled, setAutoScanEnabled] = useState<boolean>(true);
 
-  // Load initial data from AsyncStorage
+  // Load initial data from AsyncStorage (Starting fresh / zero data on fresh install)
   useEffect(() => {
     const loadSavedData = async () => {
       try {
@@ -207,9 +72,9 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const savedAccounts = await AsyncStorage.getItem(STORAGE_KEYS.ACCOUNTS);
         const savedCategories = await AsyncStorage.getItem(STORAGE_KEYS.CATEGORIES);
         const savedBudget = await AsyncStorage.getItem(STORAGE_KEYS.BUDGET);
-        const savedScannedSmsIds = await AsyncStorage.getItem('@smart_expense_tracker:scanned_sms_ids');
-        const savedLastScanTime = await AsyncStorage.getItem('@smart_expense_tracker:last_scan_time');
-        const savedAutoScanEnabled = await AsyncStorage.getItem('@smart_expense_tracker:auto_scan_enabled');
+        const savedScannedSmsIds = await AsyncStorage.getItem(STORAGE_KEYS.SCANNED_SMS_IDS);
+        const savedLastScanTime = await AsyncStorage.getItem(STORAGE_KEYS.LAST_SCAN_TIME);
+        const savedAutoScanEnabled = await AsyncStorage.getItem(STORAGE_KEYS.AUTO_SCAN_ENABLED);
 
         if (savedScannedSmsIds) {
           setScannedSmsIds(JSON.parse(savedScannedSmsIds));
@@ -217,7 +82,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (savedLastScanTime) {
           setLastScanTime(savedLastScanTime);
         }
-        if (savedAutoScanEnabled) {
+        if (savedAutoScanEnabled !== null) {
           setAutoScanEnabled(JSON.parse(savedAutoScanEnabled));
         }
 
@@ -229,7 +94,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setCategories(DEFAULT_CATEGORIES);
         }
 
-        // Load Accounts
+        // Load Accounts (defaults to empty array)
         if (savedAccounts) {
           setAccounts(JSON.parse(savedAccounts));
         } else {
@@ -237,7 +102,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setAccounts(DEFAULT_ACCOUNTS);
         }
 
-        // Load Budget
+        // Load Budget (defaults to 0 limit)
         if (savedBudget) {
           setBudget(JSON.parse(savedBudget));
         } else {
@@ -245,13 +110,12 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setBudget(DEFAULT_BUDGET);
         }
 
-        // Load Transactions
+        // Load Transactions (defaults to empty array - starting with zero)
         if (savedTransactions) {
           setTransactions(JSON.parse(savedTransactions));
         } else {
-          // Seed initial mock transactions
-          await AsyncStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(MOCK_TRANSACTIONS));
-          setTransactions(MOCK_TRANSACTIONS);
+          await AsyncStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify([]));
+          setTransactions([]);
         }
       } catch (error) {
         console.error('Error loading data from AsyncStorage:', error);
@@ -310,11 +174,11 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Toggle Auto-Scan Enabled State
   const updateAutoScanEnabled = async (enabled: boolean) => {
-    await AsyncStorage.setItem('@smart_expense_tracker:auto_scan_enabled', JSON.stringify(enabled));
+    await AsyncStorage.setItem(STORAGE_KEYS.AUTO_SCAN_ENABLED, JSON.stringify(enabled));
     setAutoScanEnabled(enabled);
   };
 
-  // Scan Messages Simulation Engine
+  // Scan Real Device SMS Messages
   const scanMessagesNow = async () => {
     let scannedCount = 0;
     let importedCount = 0;
@@ -323,10 +187,23 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const newScannedIds = [...scannedSmsIds];
 
-    for (const msg of MOCK_PHONE_INBOX_SMS) {
+    let deviceMessages: DeviceSms[] = [];
+
+    if (Platform.OS === 'android') {
+      try {
+        deviceMessages = await getDeviceInboxSms(300);
+      } catch (err: any) {
+        console.error('Failed to read real device SMS:', err);
+        throw err;
+      }
+    } else {
+      console.log('Real SMS inbox scanning is available on physical Android devices.');
+    }
+
+    for (const msg of deviceMessages) {
       scannedCount++;
 
-      // Check if message has already been scanned
+      // Check if message ID has already been scanned
       if (scannedSmsIds.includes(msg.id)) {
         duplicateCount++;
         continue;
@@ -371,15 +248,15 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // Create new transaction
       const newTx: Transaction = {
         amount: parsed.amount!,
-        currency: parsed.currency!,
+        currency: parsed.currency || 'INR',
         merchant: parsed.merchant!,
         category: parsed.category!,
         type: parsed.type!,
         account: parsed.account,
         accountId: resolvedAccountId,
-        smsBody: parsed.smsBody,
+        smsBody: parsed.smsBody || msg.body,
         isManual: false,
-        id: `tx-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        id: `tx-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
         date: new Date(msg.timestamp).toISOString(),
       };
 
@@ -399,8 +276,8 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
       await saveTransactions(updatedList);
     }
 
-    await AsyncStorage.setItem('@smart_expense_tracker:scanned_sms_ids', JSON.stringify(newScannedIds));
-    await AsyncStorage.setItem('@smart_expense_tracker:last_scan_time', nowStr);
+    await AsyncStorage.setItem(STORAGE_KEYS.SCANNED_SMS_IDS, JSON.stringify(newScannedIds));
+    await AsyncStorage.setItem(STORAGE_KEYS.LAST_SCAN_TIME, nowStr);
     
     setScannedSmsIds(newScannedIds);
     setLastScanTime(nowStr);
@@ -413,21 +290,72 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   };
 
-  // Run silent background scan once when loading completes if automatic scan is toggled
+  // Run silent background scan once when loading completes if automatic scan is toggled on Android
   useEffect(() => {
     if (loading) return;
     
-    if (autoScanEnabled) {
+    if (autoScanEnabled && Platform.OS === 'android') {
       const runAutoScanOnStartup = async () => {
         try {
           await scanMessagesNow();
         } catch (e) {
-          console.error("Automated background scanning simulation error:", e);
+          console.log("Automated startup SMS scanning status:", e);
         }
       };
       runAutoScanOnStartup();
     }
   }, [loading, autoScanEnabled]);
+
+  // Listen for real-time incoming SMS broadcasts on physical Android devices
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+
+    const subscription = DeviceEventEmitter.addListener(
+      'onSMSReceived',
+      async (event: { sender?: string; body?: string; timestamp?: number }) => {
+        if (!event || !event.body) return;
+        try {
+          const parsed = parseSMS(event.body, event.sender || 'SMS');
+          if (!parsed) return;
+
+          let resolvedAccountId = undefined;
+          if (parsed.account) {
+            const endingDigits = parsed.account.replace(/\D/g, '');
+            const matched = accounts.find(acct => acct.number === endingDigits);
+            if (matched) {
+              resolvedAccountId = matched.id;
+            }
+          }
+
+          const newTx: Transaction = {
+            id: `tx-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            amount: parsed.amount!,
+            currency: parsed.currency || 'INR',
+            merchant: parsed.merchant!,
+            category: parsed.category!,
+            type: parsed.type!,
+            account: parsed.account,
+            accountId: resolvedAccountId,
+            smsBody: parsed.smsBody || event.body,
+            isManual: false,
+            date: event.timestamp ? new Date(event.timestamp).toISOString() : new Date().toISOString(),
+          };
+
+          setTransactions(prev => {
+            const updated = [newTx, ...prev];
+            AsyncStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
+            return updated;
+          });
+        } catch (err) {
+          console.warn('Error handling incoming SMS event:', err);
+        }
+      }
+    );
+
+    return () => {
+      subscription.remove();
+    };
+  }, [accounts]);
 
   // Dynamic balance and credit card limit calculator
   const getAccountBalance = (account: Account): number => {
@@ -449,25 +377,11 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const addTransaction = async (
     txData: Omit<Transaction, 'id' | 'date' | 'isManual'> & { date?: string; isManual?: boolean }
   ): Promise<Transaction> => {
-    let resolvedAccountId = txData.accountId;
-
-    // Auto-map using account string matches if accountId was not explicitly passed
-    if (!resolvedAccountId && txData.account) {
-      const parsedNumDigits = txData.account.replace(/\D/g, ''); // Extract digits (e.g. "8504")
-      if (parsedNumDigits) {
-        const matchedAccount = accounts.find(acct => acct.number === parsedNumDigits);
-        if (matchedAccount) {
-          resolvedAccountId = matchedAccount.id;
-        }
-      }
-    }
-
     const newTx: Transaction = {
       ...txData,
-      accountId: resolvedAccountId,
       id: `tx-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       date: txData.date || new Date().toISOString(),
-      isManual: txData.isManual !== undefined ? txData.isManual : true,
+      isManual: txData.isManual ?? true,
     };
 
     const updated = [newTx, ...transactions];
@@ -475,16 +389,16 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return newTx;
   };
 
-  // Delete transaction
+  // Delete a transaction
   const deleteTransaction = async (id: string) => {
     const updated = transactions.filter(tx => tx.id !== id);
     await saveTransactions(updated);
   };
 
-  // Change category of an existing transaction (re-classification)
-  const changeTransactionCategory = async (txId: string, newCategory: string) => {
+  // Re-categorize a transaction
+  const changeTransactionCategory = async (id: string, newCategory: string) => {
     const updated = transactions.map(tx => {
-      if (tx.id === txId) {
+      if (tx.id === id) {
         return { ...tx, category: newCategory };
       }
       return tx;
@@ -492,10 +406,10 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await saveTransactions(updated);
   };
 
-  // Update Budget Configurations
+  // Update Budget
   const updateBudget = async (newBudget: Partial<Budget>) => {
     try {
-      const updatedBudget = {
+      const updatedBudget: Budget = {
         ...budget,
         ...newBudget,
         categoryLimits: {
@@ -535,13 +449,13 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const newTx = await addTransaction({
       amount: parsed.amount!,
-      currency: parsed.currency!,
+      currency: parsed.currency || 'INR',
       merchant: parsed.merchant!,
       category: parsed.category!,
       type: parsed.type!,
       account: parsed.account,
       accountId: resolvedAccountId,
-      smsBody: parsed.smsBody,
+      smsBody: parsed.smsBody || smsBody,
       isManual: false,
     });
 
@@ -550,8 +464,6 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Add a new Account
   const addAccount = async (accountData: Omit<Account, 'id'>): Promise<Account> => {
-    // Prevent duplicate account creation:
-    // "An account should be considered a duplicate when both the Bank Name and Account Number are the same."
     const isDuplicate = accounts.some(
       a => a.name.toLowerCase().trim() === accountData.name.toLowerCase().trim() &&
            a.number === accountData.number
@@ -586,7 +498,6 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Delete an Account
   const deleteAccount = async (id: string) => {
     const updatedAccts = accounts.filter(acct => acct.id !== id);
-    // Nullify or keep transaction links? Let's clean transaction links
     const updatedTx = transactions.map(tx => {
       if (tx.accountId === id) {
         return { ...tx, accountId: undefined };
@@ -628,18 +539,22 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await updateBudget({ categoryLimits: updatedLimits });
   };
 
-  // Wipe application cache
+  // Wipe application cache & reset to pure zero state
   const clearAllData = async () => {
     try {
       await AsyncStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
       await AsyncStorage.removeItem(STORAGE_KEYS.ACCOUNTS);
       await AsyncStorage.removeItem(STORAGE_KEYS.CATEGORIES);
       await AsyncStorage.removeItem(STORAGE_KEYS.BUDGET);
+      await AsyncStorage.removeItem(STORAGE_KEYS.SCANNED_SMS_IDS);
+      await AsyncStorage.removeItem(STORAGE_KEYS.LAST_SCAN_TIME);
 
       setTransactions([]);
-      setAccounts(DEFAULT_ACCOUNTS);
+      setAccounts([]);
       setCategories(DEFAULT_CATEGORIES);
       setBudget(DEFAULT_BUDGET);
+      setScannedSmsIds([]);
+      setLastScanTime(null);
     } catch (error) {
       console.error('Failed to clear data:', error);
     }
@@ -670,6 +585,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         autoScanEnabled,
         setAutoScanEnabled: updateAutoScanEnabled,
         lastScanTime,
+        requestDeviceSmsPermissions: requestSmsPermissions,
       }}
     >
       {children}
@@ -679,7 +595,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
 export const useExpenses = () => {
   const context = useContext(ExpenseContext);
-  if (context === undefined) {
+  if (!context) {
     throw new Error('useExpenses must be used within an ExpenseProvider');
   }
   return context;

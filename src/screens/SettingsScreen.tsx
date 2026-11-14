@@ -113,15 +113,15 @@ export default function SettingsScreen() {
       const res = await scanMessagesNow();
       alert(
         `Message Scan Complete!\n\n` +
-        `Scanned: ${res.scanned} SMS messages\n` +
+        `Scanned: ${res.scanned} SMS messages from device inbox\n` +
         `Imported: ${res.imported} new transaction alerts\n` +
         `Duplicates/Noise skipped: ${res.duplicates}\n\n` +
         (res.imported > 0
           ? `New items successfully mapped and linked to bank accounts / cards!`
           : `No new transaction alerts found. All items are up to date!`)
       );
-    } catch (e) {
-      alert('Failed to scan messages');
+    } catch (e: any) {
+      alert(e?.message || 'Failed to scan messages. Please ensure SMS permissions are granted in device settings.');
     }
   };
 

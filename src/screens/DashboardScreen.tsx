@@ -127,8 +127,10 @@ export default function DashboardScreen({ onNavigate }: { onNavigate: (screen: s
   const netBalance = getNetBalance();
 
   // Budget progress percentage (uses total monthly budget vs actual total spending)
-  const budgetPercentage = Math.min((totalExpense / budget.monthlyLimit) * 100, 100);
-  const isBudgetExceeded = totalExpense > budget.monthlyLimit;
+  const budgetPercentage = budget.monthlyLimit > 0
+    ? Math.min((totalExpense / budget.monthlyLimit) * 100, 100)
+    : 0;
+  const isBudgetExceeded = budget.monthlyLimit > 0 && totalExpense > budget.monthlyLimit;
 
   // Category distribution for chart
   const categoryTotals = monthlyTransactions
@@ -262,6 +264,7 @@ export default function DashboardScreen({ onNavigate }: { onNavigate: (screen: s
   };
 
   const getBudgetBarColor = () => {
+    if (budget.monthlyLimit <= 0) return '#3b82d4';
     const ratio = totalExpense / budget.monthlyLimit;
     if (ratio >= 1) return '#FF2D55';
     if (ratio >= 0.85) return '#FF9500';
@@ -346,28 +349,32 @@ export default function DashboardScreen({ onNavigate }: { onNavigate: (screen: s
         <View style={styles.sectionHeaderRow}>
           <Text style={styles.sectionTitle}>Monthly Allowance Monitor</Text>
           <Text style={[styles.budgetLimitText, isBudgetExceeded && styles.redText]}>
-            ₹{totalExpense.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / ₹{budget.monthlyLimit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+            {budget.monthlyLimit > 0
+              ? `₹${totalExpense.toLocaleString('en-IN', { maximumFractionDigits: 0 })} / ₹${budget.monthlyLimit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+              : `₹${totalExpense.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Spent`}
           </Text>
         </View>
         
         {/* Progress Bar */}
         <View style={styles.progressBarBg}>
-          <View 
+          <View
             style={[
-              styles.progressBarFill, 
-              { 
+              styles.progressBarFill,
+              {
                 width: `${budgetPercentage}%`,
-                backgroundColor: getBudgetBarColor() 
+                backgroundColor: getBudgetBarColor()
               }
-            ]} 
+            ]}
           />
         </View>
 
         <View style={styles.budgetStatusRow}>
           <Text style={styles.budgetStatusMsg}>
-            {isBudgetExceeded 
-              ? '🚨 Budget limit exceeded! Control your expenses.' 
-              : `${(100 - budgetPercentage).toFixed(0)}% of monthly budget remaining`}
+            {budget.monthlyLimit === 0
+              ? 'Set a monthly budget in Settings to track your allowance'
+              : isBudgetExceeded
+                ? '🚨 Budget limit exceeded! Control your expenses.'
+                : `${(100 - budgetPercentage).toFixed(0)}% of monthly budget remaining`}
           </Text>
         </View>
       </View>
@@ -515,12 +522,12 @@ export default function DashboardScreen({ onNavigate }: { onNavigate: (screen: s
                     <View 
                       style={[
                         styles.miniCardProgressFill, 
-                        { width: `${Math.min((bal / acct.totalLimit) * 100, 100)}%` }
-                      ]} 
+                        { width: `${acct.totalLimit > 0 ? Math.min((bal / acct.totalLimit) * 100, 100) : 0}%` }
+                      ]}
                     />
                   </View>
                   <Text style={styles.miniCardProgressText}>
-                    Available Limit: {((bal / acct.totalLimit) * 100).toFixed(0)}%
+                    Available Limit: {acct.totalLimit > 0 ? ((bal / acct.totalLimit) * 100).toFixed(0) : 0}%
                   </Text>
                 </View>
               )}
