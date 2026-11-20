@@ -1,29 +1,36 @@
 import React, { useState, useMemo } from 'react';
-import { 
-  StyleSheet, 
-  View, 
-  Text, 
-  TouchableOpacity, 
-  TextInput, 
+import {
+  StyleSheet,
+  View,
+  Text,
+  TextInput,
   ScrollView,
   KeyboardAvoidingView,
-  Platform
+  Platform,
+  TouchableOpacity,
+  Modal
 } from 'react-native';
-import { 
-  ArrowLeft, 
-  CreditCard, 
-  Calendar, 
-  Tag, 
-  Building,
+import {
+  ChevronLeft,
+  CreditCard,
   Info,
-  Save,
+  Check,
   CheckCircle,
   FileText,
   Clock,
-  ArrowDownCircle,
-  ArrowUpCircle
+  Pencil,
+  ChevronDown,
+  X,
+  Calculator,
+  Trash2
 } from 'lucide-react-native';
 import { useExpenses } from '../context/ExpenseContext';
+import { confirmAsync } from '../utils/confirm';
+import { useStyles, useTheme } from '../theme/ThemeContext';
+import { Theme } from '../theme/palette';
+import { getCategoryColor, withAlpha } from '../theme/categories';
+import { CategoryIcon, Card, GradientButton, IconButton } from '../theme/components';
+import { cardNumberInfo } from '../utils/accounts';
 
 interface TransactionDetailsScreenProps {
   transactionId: string;
@@ -31,7 +38,18 @@ interface TransactionDetailsScreenProps {
 }
 
 export default function TransactionDetailsScreen({ transactionId, onBack }: TransactionDetailsScreenProps) {
-  const { transactions, accounts, updateTransaction } = useExpenses();
+  const t = useTheme();
+  const styles = useStyles(makeStyles);
+  const {
+    transactions,
+    accounts,
+    categoriesFor,
+    updateTransaction,
+    changeTransactionCategory,
+    countSameMerchant,
+    setTransactionExcluded,
+    deleteTransaction,
+  } = useExpenses();
 
   // Find active transaction
   const transaction = useMemo(() => {
@@ -41,6 +59,8 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
   // Form editable states
   const [merchant, setMerchant] = useState(() => transaction?.merchant || '');
   const [notes, setNotes] = useState(() => transaction?.notes || '');
+  const [category, setCategory] = useState(() => transaction?.category || '');
+  const [categoryPickerVisible, setCategoryPickerVisible] = useState(false);
   const [showSavedBanner, setShowSavedBanner] = useState(false);
 
   // Find linked account
@@ -48,6 +68,10 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
     if (!transaction?.accountId) return null;
     return accounts.find(a => a.id === transaction.accountId);
   }, [accounts, transaction]);
+  // Card number this transaction was made on (may be an expired one)
+  const cardInfo = linkedAccount && transaction && linkedAccount.type === 'credit_card'
+    ? cardNumberInfo(linkedAccount, transaction)
+    : null;
 
   const handleSave = async () => {
     if (!transaction) return;
@@ -57,11 +81,46 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
     }
 
     try {
-      await updateTransaction(transaction.id, {
-        merchant: merchant.trim(),
-        notes: notes.trim()
-      });
-      
+      const newName = merchant.trim();
+      const renamed = newName !== transaction.merchant;
+
+      // A rename is always remembered for future SMS from this merchant. Only ask
+      // whether to also rename older transactions; Cancel = just this one.
+      let applyToPast = false;
+      if (renamed) {
+        const others = countSameMerchant(transaction.id);
+        if (others > 0) {
+          applyToPast = await confirmAsync(
+            'Rename past transactions?',
+            `Also rename ${others} earlier transaction${others === 1 ? '' : 's'} from "${transaction.merchant}" to "${newName}"?\n\n` +
+              `Future transactions from this merchant will be named "${newName}" either way.`,
+            'Rename all',
+            'Only this one'
+          );
+        }
+      }
+
+      await updateTransaction(
+        transaction.id,
+        { merchant: newName, notes: notes.trim() },
+        { applyToPast, remember: renamed }
+      );
+
+      if (category && category !== transaction.category) {
+        const others = countSameMerchant(transaction.id);
+        let catToPast = false;
+        if (others > 0) {
+          catToPast = await confirmAsync(
+            'Apply to past transactions?',
+            `Also change ${others} earlier transaction${others === 1 ? '' : 's'} from "${newName}" to ${category}?\n\n` +
+              `Future transactions from this merchant will use ${category} either way.`,
+            'Apply to all',
+            'Only this one'
+          );
+        }
+        await changeTransactionCategory(transaction.id, category, { applyToPast: catToPast, remember: true });
+      }
+
       setShowSavedBanner(true);
       setTimeout(() => {
         setShowSavedBanner(false);
@@ -72,105 +131,173 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
     }
   };
 
+  // Same confirmation as the Ledger's trash icon; afterwards go back, because this page has nothing left to show
+  const handleDelete = async () => {
+    if (!transaction) return;
+    const ok = await confirmAsync(
+      'Delete transaction?',
+      `Delete transaction at ${transaction.merchant}? This cannot be undone.`,
+      'Delete',
+      'Cancel',
+      true
+    );
+    if (!ok) return;
+    // Leave first: once the entry is gone this page would flash "Transaction not found"
+    const id = transaction.id;
+    onBack();
+    await deleteTransaction(id);
+  };
+
   if (!transaction) {
     return (
       <View style={styles.errorContainer}>
-        <Info size={40} color="#EF4444" />
+        <View style={styles.errorIconTile}>
+          <Info size={30} color={t.colors.debit} />
+        </View>
         <Text style={styles.errorText}>Transaction not found</Text>
-        <TouchableOpacity style={styles.backBtn} onPress={onBack}>
-          <Text style={styles.backBtnText}>Go Back</Text>
-        </TouchableOpacity>
+        <GradientButton title="Go Back" onPress={onBack} style={styles.errorBtn} height={48} />
       </View>
     );
   }
 
   const isDebit = transaction.type === 'debit';
+  const catColor = getCategoryColor(transaction.category);
+  const counted = !transaction.excluded;
+  const typeColor = isDebit ? t.colors.debit : t.colors.credit;
+  // Expense and income have separate category lists
+  const categoryOptions = categoriesFor(transaction.type);
 
   return (
-    <KeyboardAvoidingView 
+    <KeyboardAvoidingView
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      style={{ flex: 1 }}
+      style={styles.flex}
     >
       <View style={styles.container}>
         {/* Header */}
         <View style={styles.header}>
-          <TouchableOpacity style={styles.headerBackBtn} onPress={onBack}>
-            <ArrowLeft size={20} color="#1f2328" />
-            <Text style={styles.headerBackText}>Back</Text>
-          </TouchableOpacity>
-          <Text style={styles.headerTitle}>Transaction Details</Text>
-          <View style={{ width: 60 }} /> {/* Spacer */}
+          <IconButton onPress={onBack}>
+            <ChevronLeft size={20} color={t.colors.text} />
+          </IconButton>
+          <Text style={styles.headerTitle}>Transaction</Text>
+          <IconButton onPress={handleDelete}>
+            <Trash2 size={18} color={t.colors.debit} />
+          </IconButton>
         </View>
 
         {showSavedBanner && (
           <View style={styles.savedBanner}>
-            <CheckCircle size={18} color="#248a3e" />
+            <CheckCircle size={18} color={t.colors.credit} />
             <Text style={styles.savedBannerText}>Changes saved successfully!</Text>
           </View>
         )}
 
-        <ScrollView style={styles.mainScroll} contentContainerStyle={{ paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
-          
-          {/* Main Amount Card (READ-ONLY) */}
-          <View style={styles.amountCard}>
-            <View style={styles.amountIconCircle}>
-              {isDebit ? (
-                <ArrowDownCircle size={28} color="#EF4444" />
+        <ScrollView
+          style={styles.flex}
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        >
+          {/* Summary (READ-ONLY) */}
+          <View style={styles.summary}>
+            <CategoryIcon category={transaction.category} size={54} />
+            <Text style={styles.summaryMerchant} numberOfLines={2}>{transaction.merchant}</Text>
+            <Text style={[styles.amountText, { color: counted ? typeColor : t.colors.textFaint }, !counted && styles.amountExcluded]}>
+              {isDebit ? '−' : '+'}₹{transaction.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            </Text>
+            <View style={styles.badgeRow}>
+              <View style={[styles.badge, { backgroundColor: withAlpha(catColor, 0.15) }]}>
+                <Text style={[styles.badgeText, { color: catColor }]}>{transaction.category}</Text>
+              </View>
+              {transaction.isManual ? (
+                <View style={[styles.badge, { backgroundColor: t.colors.warningSoft }]}>
+                  <Text style={[styles.badgeText, { color: t.colors.warning }]}>Manual</Text>
+                </View>
               ) : (
-                <ArrowUpCircle size={28} color="#2ECC71" />
+                <View style={[styles.badge, { backgroundColor: t.colors.accentSoft }]}>
+                  <Text style={[styles.badgeText, { color: t.colors.accent }]}>Auto · SMS</Text>
+                </View>
               )}
             </View>
-            <Text style={[styles.amountText, isDebit ? styles.debitText : styles.creditText]}>
-              {isDebit ? '-' : '+'}₹{transaction.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-            </Text>
-            <Text style={styles.amountMeta}>
-              {isDebit ? 'Expense Outflow' : 'Income Inflow'} • {transaction.category}
-            </Text>
           </View>
 
+          {/* Count as expense (debit) / income (credit) — saved immediately */}
+          <Card style={styles.countCard}>
+            <View style={styles.countRow}>
+              <View style={[styles.countIcon, { backgroundColor: withAlpha(typeColor, 0.14) }]}>
+                <Calculator size={18} color={typeColor} />
+              </View>
+              <View style={styles.countTextBox}>
+                <Text style={styles.countTitle}>{isDebit ? 'Count as expense' : 'Count as income'}</Text>
+                <Text style={styles.countSub}>
+                  {counted
+                    ? `Included in ${isDebit ? 'spend' : 'income'} totals, charts${isDebit ? ' and budget' : ''}`
+                    : transaction.transfer ? 'Transfer between your own accounts. Not counted as spend or income; balances still update.' : `Not counted as ${isDebit ? 'an expense' : 'income'} (e.g. a self-transfer). Account balance still updates.`}
+                </Text>
+              </View>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                accessibilityRole="switch"
+                accessibilityLabel={isDebit ? 'Count as expense' : 'Count as income'}
+                accessibilityState={{ checked: counted }}
+                style={[styles.switchTrack, counted && { backgroundColor: typeColor, borderColor: typeColor }]}
+                onPress={() => setTransactionExcluded(transaction.id, counted)}
+              >
+                <View style={[styles.switchKnob, counted && styles.switchKnobOn]} />
+              </TouchableOpacity>
+            </View>
+          </Card>
+
           {/* EDITABLE SECTION */}
-          <View style={styles.formSection}>
-            <Text style={styles.sectionHeading}>Editable Fields</Text>
-            
-            {/* Merchant Name */}
-            <Text style={styles.label}>Merchant / Payee Name</Text>
-            <View style={styles.inputContainer}>
+          <Card style={styles.editCard}>
+            <Text style={styles.label}>Merchant name</Text>
+            <View style={styles.field}>
               <TextInput
                 placeholder="Enter merchant name..."
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={t.colors.placeholder}
                 value={merchant}
                 onChangeText={setMerchant}
-                style={styles.editableInput}
+                style={styles.fieldInput}
               />
+              <Pencil size={16} color={t.colors.textMuted} />
             </View>
 
-            {/* Notes */}
-            <Text style={styles.label}>Custom Notes</Text>
-            <View style={[styles.inputContainer, styles.notesContainer]}>
+            <Text style={styles.label}>Category</Text>
+            <TouchableOpacity
+              activeOpacity={0.75}
+              style={styles.field}
+              onPress={() => setCategoryPickerVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Change category"
+            >
+              <View style={styles.categoryValue}>
+                <CategoryIcon category={category} size={28} />
+                <Text style={styles.categoryValueText} numberOfLines={1}>{category}</Text>
+              </View>
+              <ChevronDown size={18} color={t.colors.textMuted} />
+            </TouchableOpacity>
+
+            <Text style={styles.label}>Notes</Text>
+            <View style={[styles.field, styles.notesField]}>
               <TextInput
                 placeholder="Add shopping details, invoice numbers, or personal notes..."
-                placeholderTextColor="#8E8E93"
+                placeholderTextColor={t.colors.placeholder}
                 value={notes}
                 onChangeText={setNotes}
                 multiline
                 numberOfLines={4}
-                style={[styles.editableInput, styles.notesInput]}
+                style={[styles.fieldInput, styles.notesInput]}
                 textAlignVertical="top"
               />
             </View>
-          </View>
+          </Card>
 
           {/* READ-ONLY METADATA SECTION */}
-          <View style={styles.formSection}>
-            <Text style={styles.sectionHeading}>Read-Only Details</Text>
-
+          <Card style={styles.infoCard}>
             {/* Date & Time */}
-            <View style={styles.readonlyRow}>
-              <View style={styles.readonlyLabelRow}>
-                <Calendar size={14} color="#57606a" style={{ marginRight: 8 }} />
-                <Text style={styles.readonlyLabel}>Date & Time</Text>
-              </View>
-              <Text style={styles.readonlyValue}>
+            <View style={styles.infoRow}>
+              <Clock size={18} color={t.colors.textMuted} />
+              <Text style={styles.infoLabel}>Date & time</Text>
+              <Text style={styles.infoValue}>
                 {new Date(transaction.date).toLocaleDateString('en-IN', {
                   day: 'numeric',
                   month: 'long',
@@ -183,282 +310,421 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
             </View>
 
             {/* Account / Card Linked */}
-            <View style={styles.readonlyRow}>
-              <View style={styles.readonlyLabelRow}>
-                <CreditCard size={14} color="#57606a" style={{ marginRight: 8 }} />
-                <Text style={styles.readonlyLabel}>Account / Card</Text>
-              </View>
+            <View style={[styles.infoRow, styles.infoRowDivider]}>
+              <CreditCard size={18} color={t.colors.textMuted} />
+              <Text style={styles.infoLabel}>Account</Text>
               {linkedAccount ? (
                 <View style={[styles.linkedAcctBadge, { backgroundColor: linkedAccount.color + '1A' }]}>
-                  <Text style={[styles.linkedAcctBadgeText, { color: linkedAccount.color }]}>
-                    {linkedAccount.name} (*{linkedAccount.number})
+                  <View style={[styles.linkedAcctDot, { backgroundColor: linkedAccount.color }]} />
+                  <Text style={[styles.linkedAcctBadgeText, { color: linkedAccount.color }]} numberOfLines={1}>
+                    {linkedAccount.name} •{cardInfo?.number ?? linkedAccount.number}
                   </Text>
                 </View>
               ) : (
-                <Text style={styles.readonlyValue}>Unlinked / Cash Spend</Text>
+                <Text style={styles.infoValue}>Unlinked / Cash Spend</Text>
               )}
             </View>
-
-            {/* Import Channel Status */}
-            <View style={styles.readonlyRow}>
-              <View style={styles.readonlyLabelRow}>
-                <FileText size={14} color="#57606a" style={{ marginRight: 8 }} />
-                <Text style={styles.readonlyLabel}>Import Status</Text>
-              </View>
-              <Text style={styles.readonlyValue}>
-                {transaction.isManual ? 'Manually Added Transaction' : 'Automatically Parsed via SMS'}
-              </Text>
-            </View>
-
-            {/* Original raw SMS details */}
-            {transaction.smsBody && (
-              <View style={styles.smsDetailsBox}>
-                <View style={styles.smsDetailsHeader}>
-                  <Clock size={12} color="#7c5427" style={{ marginRight: 4 }} />
-                  <Text style={styles.smsDetailsHeaderTitle}>Original SMS Reference</Text>
-                </View>
-                <Text style={styles.smsDetailsBody}>
-                  "{transaction.smsBody}"
+            {/* Made on a card that has since expired / been replaced */}
+            {cardInfo?.expired && (
+              <View style={styles.expiredRow}>
+                <Text style={styles.expiredText}>
+                  •{cardInfo.number} expired
+                  {cardInfo.replacedAt
+                    ? ` (replaced ${new Date(cardInfo.replacedAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })})`
+                    : ''}
+                  {' '}· new card is •{cardInfo.current}
                 </Text>
               </View>
             )}
-          </View>
 
-          {/* Giant Save CTA */}
-          <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
-            <Save size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
-            <Text style={styles.saveBtnText}>Save Changes</Text>
-          </TouchableOpacity>
+            {/* Import Channel Status */}
+            <View style={[styles.infoRow, styles.infoRowDivider]}>
+              <FileText size={18} color={t.colors.textMuted} />
+              <Text style={styles.infoLabel}>Import status</Text>
+              <Text style={styles.infoValue}>
+                {transaction.isManual ? 'Manually Added Transaction' : 'Automatically Parsed via SMS'}
+              </Text>
+            </View>
+          </Card>
 
+          {/* Original raw SMS details */}
+          {!!transaction.smsBody && (
+            <View>
+              <Text style={[styles.label, styles.smsLabel]}>Original SMS</Text>
+              <View style={styles.smsBubble}>
+                <Text style={styles.smsBody}>{transaction.smsBody}</Text>
+              </View>
+            </View>
+          )}
+
+          {/* Save CTA */}
+          <GradientButton
+            title="Save changes"
+            onPress={handleSave}
+            icon={<Check size={18} color="#FFFFFF" />}
+            style={styles.saveBtn}
+          />
         </ScrollView>
       </View>
+      <Modal
+        visible={categoryPickerVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCategoryPickerVisible(false)}
+      >
+        <TouchableOpacity activeOpacity={1} style={styles.sheetBackdrop} onPress={() => setCategoryPickerVisible(false)}>
+          <TouchableOpacity activeOpacity={1} style={styles.sheet} onPress={() => {}}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>{isDebit ? 'Expense category' : 'Income category'}</Text>
+              <TouchableOpacity onPress={() => setCategoryPickerVisible(false)} style={styles.sheetClose}>
+                <X size={18} color={t.colors.text} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView contentContainerStyle={styles.catGrid}>
+              {categoryOptions.map(cat => {
+                const active = cat === category;
+                return (
+                  <TouchableOpacity
+                    key={cat}
+                    activeOpacity={0.8}
+                    style={[styles.catItem, active && styles.catItemActive]}
+                    onPress={() => {
+                      setCategory(cat);
+                      setCategoryPickerVisible(false);
+                    }}
+                  >
+                    <CategoryIcon category={cat} size={38} />
+                    <Text style={[styles.catItemText, active && styles.catItemTextActive]} numberOfLines={1}>
+                      {cat}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#F7F8FA',
-  },
-  mainScroll: {
-    flex: 1,
-  },
-  errorContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: 20,
-  },
-  errorText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#1f2328',
-    marginTop: 10,
-    marginBottom: 16,
-  },
-  backBtn: {
-    backgroundColor: '#3b82d4',
-    paddingVertical: 10,
-    paddingHorizontal: 20,
-    borderRadius: 8,
-  },
-  backBtnText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 13.5,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  headerBackBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    width: 60,
-  },
-  headerBackText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#1f2328',
-    marginLeft: 4,
-  },
-  headerTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#1f2328',
-  },
-  savedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#EAF9EE',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderColor: '#C6F2D4',
-    columnGap: 6,
-  },
-  savedBannerText: {
-    fontSize: 12.5,
-    color: '#248a3e',
-    fontWeight: '700',
-  },
-  amountCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    padding: 20,
-    alignItems: 'center',
-    margin: 16,
-  },
-  amountIconCircle: {
-    marginBottom: 8,
-  },
-  amountText: {
-    fontSize: 26,
-    fontWeight: '800',
-  },
-  debitText: {
-    color: '#EF4444',
-  },
-  creditText: {
-    color: '#2ECC71',
-  },
-  amountMeta: {
-    fontSize: 11,
-    color: '#57606a',
-    marginTop: 4,
-    fontWeight: '600',
-    textTransform: 'uppercase',
-  },
-  formSection: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    padding: 16,
-    marginHorizontal: 16,
-    marginBottom: 16,
-  },
-  sectionHeading: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#57606a',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    marginBottom: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F3F4F6',
-    paddingBottom: 6,
-  },
-  label: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#57606a',
-    marginBottom: 8,
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-  },
-  inputContainer: {
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 8,
-    height: 42,
-    paddingHorizontal: 12,
-    marginBottom: 16,
-    backgroundColor: '#FAF8FA',
-    justifyContent: 'center',
-  },
-  notesContainer: {
-    height: 100,
-    paddingVertical: 10,
-  },
-  editableInput: {
-    fontSize: 13.5,
-    color: '#1f2328',
-    padding: 0,
-    fontWeight: '600',
-    flex: 1,
-  },
-  notesInput: {
-    height: '100%',
-  },
-  readonlyRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F3F4F6',
-  },
-  readonlyLabelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  readonlyLabel: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    color: '#57606a',
-  },
-  readonlyValue: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    color: '#1f2328',
-  },
-  linkedAcctBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-  },
-  linkedAcctBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  smsDetailsBox: {
-    marginTop: 14,
-    backgroundColor: '#FAF8F5',
-    borderWidth: 1,
-    borderColor: '#F3E8DB',
-    padding: 10,
-    borderRadius: 8,
-  },
-  smsDetailsHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  smsDetailsHeaderTitle: {
-    fontSize: 10.5,
-    fontWeight: '700',
-    color: '#7c5427',
-    textTransform: 'uppercase',
-  },
-  smsDetailsBody: {
-    fontSize: 11,
-    color: '#7c5427',
-    fontStyle: 'italic',
-    lineHeight: 15,
-  },
-  saveBtn: {
-    backgroundColor: '#1f2328',
-    height: 46,
-    borderRadius: 8,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginHorizontal: 16,
-    marginTop: 8,
-  },
-  saveBtnText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-});
+const makeStyles = (t: Theme) =>
+  StyleSheet.create({
+    flex: {
+      flex: 1,
+    },
+    container: {
+      flex: 1,
+      backgroundColor: t.colors.bg,
+    },
+    scrollContent: {
+      paddingHorizontal: 18,
+      paddingBottom: 32,
+    },
+    errorContainer: {
+      flex: 1,
+      justifyContent: 'center',
+      alignItems: 'center',
+      padding: 20,
+      backgroundColor: t.colors.bg,
+    },
+    errorIconTile: {
+      width: 64,
+      height: 64,
+      borderRadius: 22,
+      backgroundColor: t.colors.debitSoft,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    errorText: {
+      fontSize: 16,
+      fontWeight: '700',
+      color: t.colors.text,
+      marginTop: 14,
+      marginBottom: 18,
+    },
+    errorBtn: {
+      width: 200,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 18,
+      paddingTop: 12,
+      paddingBottom: 6,
+    },
+    headerTitle: {
+      fontSize: 15,
+      fontWeight: '700',
+      color: t.colors.text,
+    },
+    headerSpacer: {
+      width: 42,
+    },
+    savedBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.colors.creditSoft,
+      marginHorizontal: 18,
+      marginTop: 6,
+      marginBottom: 4,
+      paddingVertical: 11,
+      borderRadius: t.radius.md,
+      borderWidth: 1,
+      borderColor: t.colors.credit,
+      columnGap: 8,
+    },
+    savedBannerText: {
+      fontSize: 13,
+      color: t.colors.credit,
+      fontWeight: '700',
+    },
+    summary: {
+      alignItems: 'center',
+      marginTop: 8,
+    },
+    summaryMerchant: {
+      fontSize: 15,
+      fontWeight: '600',
+      color: t.colors.text,
+      marginTop: 10,
+      textAlign: 'center',
+    },
+    amountText: {
+      fontSize: 36,
+      fontWeight: '700',
+      letterSpacing: -0.5,
+      marginTop: 2,
+    },
+    badgeRow: {
+      flexDirection: 'row',
+      justifyContent: 'center',
+      flexWrap: 'wrap',
+      columnGap: 6,
+      rowGap: 6,
+      marginTop: 10,
+    },
+    badge: {
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+      borderRadius: t.radius.pill,
+    },
+    badgeText: {
+      fontSize: 11.5,
+      fontWeight: '700',
+    },
+    categoryValue: { flex: 1, flexDirection: 'row', alignItems: 'center' },
+    categoryValueText: { marginLeft: 10, fontSize: 14.5, fontWeight: '600', color: t.colors.text, flexShrink: 1 },
+    sheetBackdrop: { flex: 1, backgroundColor: t.colors.overlay, justifyContent: 'flex-end' },
+    sheet: {
+      backgroundColor: t.colors.surface,
+      borderTopLeftRadius: 28,
+      borderTopRightRadius: 28,
+      paddingHorizontal: 18,
+      paddingBottom: 28,
+      maxHeight: '75%',
+    },
+    sheetHandle: { alignSelf: 'center', width: 40, height: 5, borderRadius: 3, backgroundColor: t.colors.border, marginTop: 10, marginBottom: 6 },
+    sheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10 },
+    sheetTitle: { fontSize: 17, fontWeight: '700', color: t.colors.text },
+    sheetClose: {
+      width: 34,
+      height: 34,
+      borderRadius: 11,
+      backgroundColor: t.colors.surface2,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    catGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -5, paddingTop: 4 },
+    catItem: {
+      width: '30%',
+      marginHorizontal: '1.66%',
+      marginBottom: 10,
+      alignItems: 'center',
+      paddingVertical: 12,
+      borderRadius: t.radius.lg,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      backgroundColor: t.colors.surface2,
+    },
+    catItemActive: { borderColor: t.colors.accent, backgroundColor: t.colors.accentSoft },
+    catItemText: { marginTop: 6, fontSize: 12.5, fontWeight: '600', color: t.colors.text },
+    catItemTextActive: { color: t.colors.accent, fontWeight: '700' },
+    amountExcluded: {
+      textDecorationLine: 'line-through',
+    },
+    countCard: {
+      marginTop: 16,
+      paddingVertical: 14,
+    },
+    countRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+    },
+    countIcon: {
+      width: 38,
+      height: 38,
+      borderRadius: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    countTextBox: {
+      flex: 1,
+      marginHorizontal: 12,
+    },
+    countTitle: {
+      fontSize: 14.5,
+      fontWeight: '700',
+      color: t.colors.text,
+    },
+    countSub: {
+      fontSize: 12,
+      color: t.colors.textMuted,
+      marginTop: 2,
+      lineHeight: 16,
+    },
+    switchTrack: {
+      width: 46,
+      height: 28,
+      borderRadius: 14,
+      padding: 3,
+      justifyContent: 'center',
+      backgroundColor: t.colors.bg2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+    },
+    switchKnob: {
+      width: 22,
+      height: 22,
+      borderRadius: 11,
+      backgroundColor: '#FFFFFF',
+    },
+    switchKnobOn: {
+      alignSelf: 'flex-end',
+    },
+    editCard: {
+      marginTop: 12,
+      paddingTop: 0,
+      paddingBottom: 16,
+    },
+    label: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      textTransform: 'uppercase',
+      letterSpacing: 0.8,
+      marginTop: 14,
+      marginBottom: 7,
+      marginHorizontal: 2,
+    },
+    field: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.md,
+      paddingHorizontal: 14,
+      minHeight: 48,
+    },
+    fieldInput: {
+      flex: 1,
+      fontSize: 14.5,
+      fontWeight: '600',
+      color: t.colors.text,
+      paddingVertical: 10,
+      paddingHorizontal: 0,
+      marginRight: 8,
+    },
+    notesField: {
+      height: 104,
+      alignItems: 'stretch',
+    },
+    notesInput: {
+      height: '100%',
+      marginRight: 0,
+    },
+    infoCard: {
+      marginTop: 12,
+      paddingVertical: 2,
+    },
+    infoRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 13,
+      columnGap: 12,
+    },
+    infoRowDivider: {
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: t.colors.border,
+    },
+    infoLabel: {
+      fontSize: 13,
+      fontWeight: '500',
+      color: t.colors.textMuted,
+    },
+    infoValue: {
+      flex: 1,
+      fontSize: 13,
+      fontWeight: '700',
+      color: t.colors.text,
+      textAlign: 'right',
+    },
+    expiredRow: {
+      backgroundColor: t.colors.warningSoft,
+      borderRadius: t.radius.md,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+      marginBottom: 10,
+    },
+    expiredText: {
+      fontSize: 12.5,
+      fontWeight: '700',
+      color: t.colors.warning,
+    },
+    linkedAcctBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginLeft: 'auto',
+      flexShrink: 1,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: t.radius.pill,
+    },
+    linkedAcctDot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      marginRight: 6,
+    },
+    linkedAcctBadgeText: {
+      fontSize: 12.5,
+      fontWeight: '700',
+      flexShrink: 1,
+    },
+    smsLabel: {
+      marginTop: 18,
+    },
+    smsBubble: {
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderTopLeftRadius: 18,
+      borderTopRightRadius: 18,
+      borderBottomRightRadius: 18,
+      borderBottomLeftRadius: 6,
+      paddingVertical: 13,
+      paddingHorizontal: 14,
+    },
+    smsBody: {
+      fontSize: 13,
+      lineHeight: 19.5,
+      color: t.colors.text,
+    },
+    saveBtn: {
+      marginTop: 22,
+    },
+  });
