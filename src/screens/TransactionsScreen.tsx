@@ -1,60 +1,169 @@
 import React, { useState } from 'react';
-import { 
-  View, 
-  Text, 
-  StyleSheet, 
-  FlatList, 
-  TouchableOpacity, 
-  TextInput, 
-  Modal, 
+import {
+  View,
+  Text,
+  StyleSheet,
+  SectionList,
+  TouchableOpacity,
+  TextInput,
+  Modal,
   ScrollView
 } from 'react-native';
-import { useExpenses } from '../context/ExpenseContext';
-import { Transaction, Account } from '../types';
-import { getCategoryIcon } from './DashboardScreen';
-import { 
-  Search, 
-  Plus, 
-  Trash2, 
-  X, 
+import { useExpenses, isCounted } from '../context/ExpenseContext';
+import ExportButton from './ExportButton';
+import { cardNumberInfo } from '../utils/accounts';
+import { confirmAsync } from '../utils/confirm';
+import { Transaction } from '../types';
+import {
+  Search,
+  Plus,
+  Trash2,
+  X,
   CreditCard,
-  Tag,
   ChevronDown,
-  Building,
   Calendar,
   SlidersHorizontal,
   Check,
   TrendingUp,
-  AlertCircle
+  PieChart,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowUpRight
 } from 'lucide-react-native';
+import { useStyles, useTheme } from '../theme/ThemeContext';
+import { Theme, glowShadow } from '../theme/palette';
+import GradientView from '../theme/GradientView';
+import { getCategoryColor, withAlpha } from '../theme/categories';
+import { CategoryIcon, Card, Chip, GradientButton } from '../theme/components';
+import MonthPickerModal, { formatMonthYear, isSameMonth, startOfMonth } from '../theme/MonthPickerModal';
+
+export type LedgerPeriod = 'month' | 'last3m' | 'last6m' | 'all' | 'custom';
+
+/** All Ledger filters. Kept by App while visiting a transaction; reset when the Ledger tab is tapped. */
+export interface LedgerFilters {
+  period: LedgerPeriod;
+  /** First day of the month shown when period === 'month' (ISO) */
+  month: string;
+  startDate: string;
+  endDate: string;
+  accountIds: string[];
+  category: string;
+  type: 'All' | 'debit' | 'credit';
+}
+
+export const defaultLedgerFilters = (month?: Date): LedgerFilters => ({
+  period: 'month',
+  month: startOfMonth(month ?? new Date()).toISOString(),
+  startDate: '',
+  endDate: '',
+  accountIds: [],
+  category: 'All',
+  type: 'All',
+});
 
 interface TransactionsScreenProps {
   onNavigate?: (screen: string, params?: any) => void;
+  initialFilters?: LedgerFilters | null;
+  onFiltersChange?: (filters: LedgerFilters) => void;
 }
 
-export default function TransactionsScreen({ onNavigate }: TransactionsScreenProps) {
+interface DaySection {
+  key: string;
+  title: string;
+  net: number;
+  data: Transaction[];
+}
+
+const formatINR = (n: number) =>
+  Math.abs(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+
+const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+
+const dayTitle = (d: Date) => {
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (dayKey(d) === dayKey(today)) return 'Today';
+  if (dayKey(d) === dayKey(yesterday)) return 'Yesterday';
+  return d.toLocaleDateString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    ...(d.getFullYear() !== today.getFullYear() ? { year: 'numeric' as const } : {})
+  });
+};
+
+/** Group an already-ordered list into day sections (keeps the incoming order). */
+const groupByDay = (list: Transaction[]): DaySection[] => {
+  const map = new Map<string, DaySection>();
+  for (const tx of list) {
+    const d = new Date(tx.date);
+    const k = dayKey(d);
+    let section = map.get(k);
+    if (!section) {
+      section = { key: k, title: dayTitle(d), net: 0, data: [] };
+      map.set(k, section);
+    }
+    section.data.push(tx);
+    if (isCounted(tx)) section.net += tx.type === 'credit' ? tx.amount : -tx.amount;
+  }
+  return Array.from(map.values());
+};
+
+export default function TransactionsScreen({ onNavigate, initialFilters, onFiltersChange }: TransactionsScreenProps) {
+  const t = useTheme();
+  const styles = useStyles(makeStyles);
   const { 
     transactions, 
     accounts, 
-    categories, 
-    addTransaction, 
+    categories,
+    incomeCategories,
+    categoriesFor,
+    addTransaction,
     deleteTransaction,
-    changeTransactionCategory 
+    changeTransactionCategory,
+    countSameMerchant,
+    setTransactionExcluded
   } = useExpenses();
 
   // Search & Filters state
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   
-  // New Compact Filters State
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]); // Empty means All
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
-  const [selectedType, setSelectedType] = useState<string>('All'); // 'All' | 'debit' | 'credit'
-  const [datePreset, setDatePreset] = useState<'all' | 'last3m' | 'last6m' | 'custom'>('all');
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
+  // Applied filters (default: current month, everything else "All")
+  const [filters, setFiltersState] = useState<LedgerFilters>(() => initialFilters ?? defaultLedgerFilters());
+  const setFilters = (next: LedgerFilters) => {
+    setFiltersState(next);
+    onFiltersChange?.(next);
+  };
+  const { period, startDate, endDate } = filters;
+  const selectedAccountIds = filters.accountIds;
+  // A category deleted in Settings while it was the active filter no longer exists: treat it as "All"
+  const selectedCategory =
+    filters.category !== 'All' && !categories.includes(filters.category) && !incomeCategories.includes(filters.category)
+      ? 'All'
+      : filters.category;
+  const selectedType = filters.type;
+  const viewMonth = new Date(filters.month);
 
-  // Active filter overlay modal state
-  const [activeFilterOverlay, setActiveFilterOverlay] = useState<'accounts' | 'date' | 'category' | 'type' | null>(null);
+  // Filter sheet edits a draft; "Apply filters" commits it
+  const [filterSheetVisible, setFilterSheetVisible] = useState(false);
+  const [draft, setDraft] = useState<LedgerFilters>(filters);
+  const [monthPickerVisible, setMonthPickerVisible] = useState(false);
+  const [monthPickerTarget, setMonthPickerTarget] = useState<'applied' | 'draft'>('applied');
+
+  const openFilterSheet = () => {
+    setDraft(filters);
+    setFilterSheetVisible(true);
+  };
+
+  const shiftMonth = (delta: number) => {
+    const d = new Date(viewMonth.getFullYear(), viewMonth.getMonth() + delta, 1);
+    if (d > startOfMonth(new Date())) return;
+    setFilters({ ...filters, period: 'month', month: d.toISOString() });
+  };
 
   // Add Manual Transaction Modal State
   const [modalVisible, setModalVisible] = useState(false);
@@ -89,15 +198,17 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
     const txDate = new Date(tx.date);
     const now = new Date();
 
-    if (datePreset === 'last3m') {
+    if (period === 'month') {
+      matchesDate = isSameMonth(txDate, viewMonth);
+    } else if (period === 'last3m') {
       const limit = new Date();
       limit.setMonth(now.getMonth() - 3);
       matchesDate = txDate >= limit;
-    } else if (datePreset === 'last6m') {
+    } else if (period === 'last6m') {
       const limit = new Date();
       limit.setMonth(now.getMonth() - 6);
       matchesDate = txDate >= limit;
-    } else if (datePreset === 'custom') {
+    } else if (period === 'custom') {
       if (startDate) {
         const s = new Date(startDate);
         s.setHours(0, 0, 0, 0);
@@ -138,7 +249,7 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
       amount: numAmount,
       currency: 'INR',
       merchant: merchant.trim(),
-      category: type === 'credit' && category !== 'Income' ? 'Income' : category,
+      category: categoriesFor(type).includes(category) ? category : type === 'credit' ? 'Income' : 'Others',
       type,
       accountId: accountId || undefined,
       account: selectedAcctText,
@@ -160,82 +271,161 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
   };
 
   const handleReclassify = async (newCategory: string) => {
-    if (activeTxId) {
-      await changeTransactionCategory(activeTxId, newCategory);
-      setReclassifyModalVisible(false);
-      setActiveTxId(null);
+    if (!activeTxId) return;
+    const txId = activeTxId;
+    const tx = transactions.find(t => t.id === txId);
+    setReclassifyModalVisible(false);
+    setActiveTxId(null);
+    if (!tx || tx.category === newCategory) return;
+
+    // Always remember the choice for future SMS from this merchant. Only ask
+    // whether to also fix older transactions; Cancel = just this one.
+    const others = countSameMerchant(txId);
+    let applyToPast = false;
+    if (others > 0) {
+      applyToPast = await confirmAsync(
+        'Apply to past transactions?',
+        `Also change ${others} earlier transaction${others === 1 ? '' : 's'} from "${tx.merchant}" to ${newCategory}?\n\n` +
+          `Future transactions from this merchant will use ${newCategory} either way.`,
+        'Apply to all',
+        'Only this one'
+      );
     }
+    await changeTransactionCategory(txId, newCategory, { applyToPast, remember: true });
   };
 
-  const confirmDelete = (id: string, merchant: string) => {
-    if (confirm(`Delete transaction at ${merchant}?`)) {
+  const confirmDelete = async (id: string, merchant: string) => {
+    if (await confirmAsync('Delete transaction?', `Delete transaction at ${merchant}?`, 'Delete', 'Cancel', true)) {
       deleteTransaction(id);
     }
   };
 
   const toggleAccountFilter = (id: string) => {
-    setSelectedAccountIds(prev => {
-      if (prev.includes(id)) {
-        return prev.filter(item => item !== id);
-      } else {
-        return [...prev, id];
-      }
-    });
+    setDraft(prev => ({
+      ...prev,
+      accountIds: prev.accountIds.includes(id)
+        ? prev.accountIds.filter(item => item !== id)
+        : [...prev.accountIds, id],
+    }));
   };
 
-  const renderTxItem = ({ item }: { item: Transaction }) => {
+  // Category filter options follow the chosen type (expense / income / both)
+  const filterCategoryOptions =
+    draft.type === 'debit'
+      ? categories
+      : draft.type === 'credit'
+        ? incomeCategories
+        : [...categories, ...incomeCategories.filter(c => !categories.includes(c))];
+
+  // Categories offered in the reclassify sheet match the transaction type
+  const reclassifyTx = activeTxId ? transactions.find(tx => tx.id === activeTxId) : undefined;
+  const reclassifyOptions = categoriesFor(reclassifyTx?.type ?? 'debit');
+
+  const isCurrentMonth = isSameMonth(viewMonth, new Date());
+  const periodLabel = (f: LedgerFilters) =>
+    f.period === 'month'
+      ? formatMonthYear(new Date(f.month))
+      : f.period === 'last3m'
+        ? 'Last 3 months'
+        : f.period === 'last6m'
+          ? 'Last 6 months'
+          : f.period === 'all'
+            ? 'All time'
+            : !f.startDate && !f.endDate
+              ? 'Custom range'
+              : `${f.startDate || 'Start'} → ${f.endDate || 'Today'}`;
+
+  // Number of non-period filters applied, and the badge count on the filter icon
+  const extraFilterCount =
+    (selectedAccountIds.length > 0 ? 1 : 0) + (selectedCategory !== 'All' ? 1 : 0) + (selectedType !== 'All' ? 1 : 0);
+  const isDefaultPeriod = period === 'month' && isCurrentMonth;
+  const filterBadgeCount = extraFilterCount + (isDefaultPeriod ? 0 : 1);
+
+
+  const hasActiveFilters = !!searchQuery || filterBadgeCount > 0;
+
+  // Derived display values (computed from the already-filtered list)
+  const sections = groupByDay(filteredTransactions);
+  let totalSpent = 0;
+  let totalReceived = 0;
+  for (const tx of filteredTransactions) {
+    if (!isCounted(tx)) continue; // switched off: not counted as expense / income
+    if (tx.type === 'credit') totalReceived += tx.amount;
+    else totalSpent += tx.amount;
+  }
+
+  const renderTxItem = ({ item, index, section }: { item: Transaction; index: number; section: DaySection }) => {
     const isCredit = item.type === 'credit';
+    const counted = isCounted(item);
+    const toggleColor = isCredit ? t.colors.credit : t.colors.debit;
     const txAccount = accounts.find(a => a.id === item.accountId);
-    
+    const isFirst = index === 0;
+    const isLast = index === section.data.length - 1;
+
     return (
-      <TouchableOpacity
-        style={styles.txItem}
-        onPress={() => onNavigate && onNavigate('TransactionDetails', { id: item.id, backTab: 'Transactions' })}
-      >
-        <View style={styles.txLeft}>
-          <View style={styles.txIconContainer}>
-            {getCategoryIcon(item.category, 22)}
-          </View>
+      <View style={[styles.rowShell, isFirst && styles.rowShellFirst, isLast && styles.rowShellLast]}>
+        <TouchableOpacity
+          activeOpacity={0.7}
+          style={[styles.txItem, !isFirst && styles.txItemDivider]}
+          onPress={() => onNavigate && onNavigate('TransactionDetails', { id: item.id, backTab: 'Transactions' })}
+        >
+          <CategoryIcon category={item.category} size={44} />
+
           <View style={styles.txInfo}>
             <View style={styles.merchantRow}>
               <Text style={styles.txMerchant} numberOfLines={1}>{item.merchant}</Text>
               {item.isManual ? (
-                <View style={[styles.badge, styles.manualBadge]}>
-                  <Text style={styles.badgeText}>Manual</Text>
+                <View style={[styles.sourceBadge, { backgroundColor: t.colors.warningSoft }]}>
+                  <Text style={[styles.sourceBadgeText, { color: t.colors.warning }]}>Manual</Text>
                 </View>
               ) : (
-                <View style={[styles.badge, styles.smsBadge]}>
-                  <Text style={styles.badgeText}>SMS</Text>
+                <View style={[styles.sourceBadge, { backgroundColor: t.colors.accentSoft }]}>
+                  <Text style={[styles.sourceBadgeText, { color: t.colors.accent }]}>SMS</Text>
                 </View>
               )}
             </View>
-            <Text style={styles.txDate}>
-              {new Date(item.date).toLocaleDateString('en-IN', { 
-                month: 'short', 
-                day: 'numeric',
-                year: 'numeric',
-                hour: '2-digit',
-                minute: '2-digit'
-              })}
-            </Text>
-            
-            {/* Display associated Account Card name if present */}
-            {txAccount ? (
-              <View style={[styles.acctBadge, { backgroundColor: txAccount.color + '1A' }]}>
-                <CreditCard size={10} color={txAccount.color} />
-                <Text style={[styles.acctBadgeText, { color: txAccount.color }]}>
-                  {txAccount.name} (*{txAccount.number})
+
+            <View style={styles.metaRow}>
+              {/* Category badge → reclassify drawer */}
+              <TouchableOpacity
+                style={[styles.categoryBadge, { backgroundColor: withAlpha(getCategoryColor(item.category), 0.14) }]}
+                onPress={() => triggerReclassify(item.id)}
+                hitSlop={{ top: 12, bottom: 12, left: 10, right: 10 }}
+                accessibilityRole="button"
+                accessibilityLabel={`Change category ${item.category}`}
+              >
+                <Text style={[styles.categoryBadgeText, { color: getCategoryColor(item.category) }]} numberOfLines={1}>
+                  {item.transfer ? 'Transfer' : item.category}
                 </Text>
-              </View>
-            ) : item.account ? (
-              <View style={styles.acctBadge}>
-                <CreditCard size={10} color="#57606a" />
-                <Text style={styles.acctBadgeText}>{item.account} (Unlinked)</Text>
-              </View>
-            ) : null}
-            
+                <ChevronDown size={11} color={getCategoryColor(item.category)} style={styles.categoryChevron} />
+              </TouchableOpacity>
+
+              {/* Associated account, if present */}
+              {txAccount ? (
+                <View style={styles.acctMeta}>
+                  <Text style={styles.metaDot}>·</Text>
+                  <View style={[styles.acctColorDot, { backgroundColor: txAccount.color }]} />
+                  <Text style={[styles.acctMetaText, { color: txAccount.color }]} numberOfLines={1}>
+                    {(() => {
+                      // Old card number (e.g. •7441 expired → now •9843)
+                      const card = txAccount.type === 'credit_card' ? cardNumberInfo(txAccount, item) : null;
+                      return card?.expired
+                        ? `${txAccount.name} •${card.number} (expired)`
+                        : txAccount.type === 'cash' ? txAccount.name : `${txAccount.name} •${txAccount.number}`;
+                    })()}
+                  </Text>
+                </View>
+              ) : item.account ? (
+                <View style={styles.acctMeta}>
+                  <Text style={styles.metaDot}>·</Text>
+                  <CreditCard size={11} color={t.colors.textMuted} />
+                  <Text style={styles.acctMetaText} numberOfLines={1}>{item.account} (Unlinked)</Text>
+                </View>
+              ) : null}
+            </View>
+
             {/* Original SMS preview */}
-            {item.smsBody && (
+            {!!item.smsBody && (
               <View style={styles.smsPreview}>
                 <Text style={styles.smsPreviewText} numberOfLines={2}>
                   {item.smsBody}
@@ -243,335 +433,494 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
               </View>
             )}
           </View>
-        </View>
 
-        <View style={styles.txRight}>
-          <Text style={[styles.txAmount, isCredit ? styles.greenAmount : styles.redAmount]}>
-            {isCredit ? '+' : '-'}₹{item.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-          </Text>
-          
-          <TouchableOpacity 
-            style={styles.reclassifyBadge}
-            onPress={() => triggerReclassify(item.id)}
-          >
-            <Text style={styles.txCategory}>{item.category}</Text>
-            <ChevronDown size={10} color="#8E8E93" style={{ marginLeft: 3 }} />
-          </TouchableOpacity>
-          
-          <TouchableOpacity 
-            style={styles.deleteBtn} 
-            onPress={() => confirmDelete(item.id, item.merchant)}
-          >
-            <Trash2 size={15} color="#FF2D55" />
-          </TouchableOpacity>
-        </View>
-      </TouchableOpacity>
+          <View style={styles.txRight}>
+            <Text
+              style={[
+                styles.txAmount,
+                { color: !counted ? t.colors.textFaint : isCredit ? t.colors.credit : t.colors.debit },
+                !counted && styles.txAmountExcluded,
+              ]}
+              numberOfLines={1}
+            >
+              {isCredit ? '+' : '−'}₹{item.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            </Text>
+            {/* Count as expense (debit) / income (credit) — tap to switch on/off */}
+            <TouchableOpacity
+              activeOpacity={0.8}
+              style={[styles.countToggle, { backgroundColor: counted ? withAlpha(toggleColor, 0.14) : t.colors.bg2 }]}
+              onPress={() => setTransactionExcluded(item.id, counted)}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: counted }}
+              accessibilityLabel={isCredit ? 'Count as income' : 'Count as expense'}
+            >
+              <View style={[styles.countToggleTrack, { backgroundColor: counted ? toggleColor : t.colors.border }]}>
+                <View style={[styles.countToggleKnob, counted && styles.countToggleKnobOn]} />
+              </View>
+              <Text style={[styles.countToggleText, { color: counted ? toggleColor : t.colors.textMuted }]}>
+                {isCredit ? 'Income' : 'Expense'}
+              </Text>
+            </TouchableOpacity>
+            <Text style={styles.txTime}>
+              {new Date(item.date).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+            </Text>
+            <TouchableOpacity
+              style={styles.deleteBtn}
+              onPress={() => confirmDelete(item.id, item.merchant)}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            >
+              <Trash2 size={14} color={t.colors.debit} />
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </View>
     );
   };
 
+  const renderSectionHeader = ({ section }: { section: DaySection }) => (
+    <View style={styles.dayHeader}>
+      <Text style={styles.dayLabel}>{section.title}</Text>
+      <Text style={styles.dayNet}>
+        {section.net < 0 ? '−' : '+'}₹{formatINR(section.net)}
+      </Text>
+    </View>
+  );
+
+  const listHeader = (
+    <View style={styles.summaryRow}>
+      <Card style={styles.summaryTile}>
+        <View style={styles.summaryLabelRow}>
+          <View style={[styles.summaryIcon, { backgroundColor: t.colors.creditSoft }]}>
+            <ArrowDownLeft size={13} color={t.colors.credit} />
+          </View>
+          <Text style={styles.summaryLabel}>Received</Text>
+        </View>
+        <Text style={[styles.summaryValue, { color: t.colors.credit }]} numberOfLines={1} adjustsFontSizeToFit>
+          ₹{formatINR(totalReceived)}
+        </Text>
+      </Card>
+      <Card style={styles.summaryTile}>
+        <View style={styles.summaryLabelRow}>
+          <View style={[styles.summaryIcon, { backgroundColor: t.colors.debitSoft }]}>
+            <ArrowUpRight size={13} color={t.colors.debit} />
+          </View>
+          <Text style={styles.summaryLabel}>Spent</Text>
+        </View>
+        <Text style={[styles.summaryValue, { color: t.colors.debit }]} numberOfLines={1} adjustsFontSizeToFit>
+          ₹{formatINR(totalSpent)}
+        </Text>
+      </Card>
+    </View>
+  );
+
+  const emptyState = (
+    <View style={styles.emptyContainer}>
+      <View style={styles.emptyIconTile}>
+        <AlertCircle size={28} color={t.colors.textMuted} />
+      </View>
+      <Text style={styles.emptyText}>No matching transaction records</Text>
+      {hasActiveFilters && (
+        <TouchableOpacity
+          style={styles.resetFiltersBtn}
+          onPress={() => {
+            setSearchQuery('');
+            setFilters(defaultLedgerFilters());
+          }}
+        >
+          <Text style={styles.resetFiltersBtnText}>Clear All Filters</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+
+
   return (
     <View style={styles.container}>
-      
-      {/* Search and manual add header */}
-      <View style={styles.headerArea}>
-        <View style={styles.searchBox}>
-          <Search size={18} color="#8E8E93" style={styles.searchIcon} />
-          <TextInput
-            placeholder="Search merchants or SMS..."
-            placeholderTextColor="#8E8E93"
-            value={searchQuery}
-            onChangeText={setSearchQuery}
-            style={styles.searchInput}
-          />
-          {searchQuery ? (
-            <TouchableOpacity onPress={() => setSearchQuery('')}>
-              <X size={16} color="#8E8E93" />
-            </TouchableOpacity>
-          ) : null}
-        </View>
-        <TouchableOpacity style={styles.addBtn} onPress={() => setModalVisible(true)}>
-          <Plus size={18} color="#FFFFFF" />
-          <Text style={styles.addBtnText}>Manual Add</Text>
-        </TouchableOpacity>
-      </View>
 
-      {/* COMPACT FILTER BUTTONS ROW */}
-      <View style={styles.compactFilterBar}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterScroll}>
-          {/* Trend View Premium Trigger */}
-          {onNavigate && (
-            <TouchableOpacity 
-              style={styles.trendButton}
-              onPress={() => onNavigate('TrendView')}
-            >
-              <TrendingUp size={13} color="#FFFFFF" />
-              <Text style={styles.trendButtonText}>Trend View</Text>
-            </TouchableOpacity>
-          )}
-
-          {/* Accounts Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, selectedAccountIds.length > 0 && styles.filterBadgeActive]}
-            onPress={() => setActiveFilterOverlay('accounts')}
-          >
-            <CreditCard size={13} color={selectedAccountIds.length > 0 ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeLabel, selectedAccountIds.length > 0 && styles.filterBadgeLabelActive]}>
-              {selectedAccountIds.length === 0 ? 'All Accounts' : `Accounts (${selectedAccountIds.length})`}
-            </Text>
-            <ChevronDown size={11} color={selectedAccountIds.length > 0 ? '#3b82d4' : '#57606a'} />
-          </TouchableOpacity>
-
-          {/* Date Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, datePreset !== 'all' && styles.filterBadgeActive]}
-            onPress={() => setActiveFilterOverlay('date')}
-          >
-            <Calendar size={13} color={datePreset !== 'all' ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeLabel, datePreset !== 'all' && styles.filterBadgeLabelActive]}>
-              {datePreset === 'all' ? 'All Time' : datePreset === 'last3m' ? 'Last 3M' : datePreset === 'last6m' ? 'Last 6M' : 'Custom'}
-            </Text>
-            <ChevronDown size={11} color={datePreset !== 'all' ? '#3b82d4' : '#57606a'} />
-          </TouchableOpacity>
-
-          {/* Category Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, selectedCategory !== 'All' && styles.filterBadgeActive]}
-            onPress={() => setActiveFilterOverlay('category')}
-          >
-            <Tag size={13} color={selectedCategory !== 'All' ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeLabel, selectedCategory !== 'All' && styles.filterBadgeLabelActive]}>
-              {selectedCategory === 'All' ? 'All Categories' : selectedCategory}
-            </Text>
-            <ChevronDown size={11} color={selectedCategory !== 'All' ? '#3b82d4' : '#57606a'} />
-          </TouchableOpacity>
-
-          {/* Spend Type Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, selectedType !== 'All' && styles.filterBadgeActive]}
-            onPress={() => setActiveFilterOverlay('type')}
-          >
-            <SlidersHorizontal size={13} color={selectedType !== 'All' ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeLabel, selectedType !== 'All' && styles.filterBadgeLabelActive]}>
-              {selectedType === 'All' ? 'All Spends' : selectedType === 'debit' ? 'Expenses' : 'Income'}
-            </Text>
-            <ChevronDown size={11} color={selectedType !== 'All' ? '#3b82d4' : '#57606a'} />
-          </TouchableOpacity>
-        </ScrollView>
-      </View>
-
-      {/* List Feed */}
-      <View style={styles.listContainer}>
-        {filteredTransactions.length === 0 ? (
-          <View style={styles.emptyContainer}>
-            <AlertCircle size={32} color="#9CA3AF" />
-            <Text style={styles.emptyText}>No matching transaction records</Text>
-            {(searchQuery || selectedCategory !== 'All' || selectedType !== 'All' || selectedAccountIds.length > 0 || datePreset !== 'all') && (
-              <TouchableOpacity 
-                style={styles.resetFiltersBtn} 
-                onPress={() => {
+      {/* Title + Categories / Trend View triggers */}
+      <View style={styles.titleRow}>
+        <Text style={styles.h1}>Ledger</Text>
+        {!!onNavigate && (
+          <View style={styles.titleActions}>
+            <View style={styles.titleActionGap}>
+              <ExportButton defaultSections={['summary', 'transactions']} />
+            </View>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.filterBtn, styles.titleActionGap, (searchOpen || !!searchQuery) && styles.filterBtnActive]}
+              onPress={() => {
+                if (searchOpen) {
+                  setSearchOpen(false);
                   setSearchQuery('');
-                  setSelectedCategory('All');
-                  setSelectedType('All');
-                  setSelectedAccountIds([]);
-                  setDatePreset('all');
-                  setStartDate('');
-                  setEndDate('');
-                }}
-              >
-                <Text style={styles.resetFiltersBtnText}>Clear All Filters</Text>
-              </TouchableOpacity>
-            )}
+                } else {
+                  setSearchOpen(true);
+                }
+              }}
+              accessibilityLabel="Search"
+            >
+              <Search size={19} color={searchOpen || !!searchQuery ? t.colors.accent : t.colors.text} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.filterBtn, styles.titleActionGap, filterBadgeCount > 0 && styles.filterBtnActive]}
+              onPress={openFilterSheet}
+              accessibilityLabel="Filters"
+            >
+              <SlidersHorizontal size={19} color={filterBadgeCount > 0 ? t.colors.accent : t.colors.text} />
+              {filterBadgeCount > 0 && (
+                <View style={styles.filterBadge}>
+                  <Text style={styles.filterBadgeText}>{filterBadgeCount}</Text>
+                </View>
+              )}
+            </TouchableOpacity>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.trendBtnWrap, styles.titleActionGap, glowShadow(t)]}
+              onPress={() => onNavigate('CategoryView')}
+              accessibilityLabel="Category View"
+            >
+              <GradientView colors={t.gradients.hero} style={styles.trendBtn}>
+                <PieChart size={20} color="#FFFFFF" />
+              </GradientView>
+            </TouchableOpacity>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={[styles.trendBtnWrap, glowShadow(t)]}
+              onPress={() => onNavigate('TrendView')}
+              accessibilityLabel="Trend View"
+            >
+              <GradientView colors={t.gradients.hero} style={styles.trendBtn}>
+                <TrendingUp size={20} color="#FFFFFF" />
+              </GradientView>
+            </TouchableOpacity>
           </View>
-        ) : (
-          <FlatList
-            data={filteredTransactions}
-            renderItem={renderTxItem}
-            keyExtractor={item => item.id}
-            contentContainerStyle={styles.listScrollContent}
-            showsVerticalScrollIndicator={false}
-          />
         )}
       </View>
 
+      {/* Search (opened from the search icon) */}
+      {(searchOpen || !!searchQuery) && (
+        <View style={styles.searchBox}>
+          <Search size={18} color={t.colors.textMuted} />
+          <TextInput
+            placeholder="Search merchants or SMS..."
+            placeholderTextColor={t.colors.placeholder}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            style={styles.searchInput}
+            autoFocus={searchOpen && !searchQuery}
+            returnKeyType="search"
+          />
+          <TouchableOpacity
+            onPress={() => {
+              setSearchQuery('');
+              setSearchOpen(false);
+            }}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityLabel="Close search"
+          >
+            <X size={16} color={t.colors.textMuted} />
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Period bar: month navigation (default = current month) or the chosen range */}
+      <View style={styles.periodBar}>
+        {period === 'month' ? (
+          <>
+            <TouchableOpacity style={styles.periodArrow} onPress={() => shiftMonth(-1)} accessibilityLabel="Previous month">
+              <ChevronLeft size={18} color={t.colors.text} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.periodCenter}
+              onPress={() => {
+                setMonthPickerTarget('applied');
+                setMonthPickerVisible(true);
+              }}
+            >
+              <Calendar size={14} color={t.colors.accent} />
+              <Text style={styles.periodText}>{formatMonthYear(viewMonth)}</Text>
+              <ChevronDown size={14} color={t.colors.textMuted} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.periodArrow, isCurrentMonth && styles.periodArrowDisabled]}
+              onPress={() => shiftMonth(1)}
+              disabled={isCurrentMonth}
+              accessibilityLabel="Next month"
+            >
+              <ChevronRight size={18} color={t.colors.text} />
+            </TouchableOpacity>
+          </>
+        ) : (
+          <>
+            <TouchableOpacity style={styles.periodCenter} onPress={openFilterSheet}>
+              <Calendar size={14} color={t.colors.accent} />
+              <Text style={styles.periodText} numberOfLines={1}>{periodLabel(filters)}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.periodReset}
+              onPress={() => setFilters({ ...filters, period: 'month', month: startOfMonth(new Date()).toISOString() })}
+            >
+              <Text style={styles.periodResetText}>This month</Text>
+            </TouchableOpacity>
+          </>
+        )}
+      </View>
+
+      {/* Active (non-period) filters — tap to remove */}
+      {extraFilterCount > 0 && (
+        <View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterScroll}>
+            {selectedType !== 'All' && (
+              <Chip
+                label={selectedType === 'debit' ? 'Expenses' : 'Income'}
+                active
+                onPress={() => setFilters({ ...filters, type: 'All' })}
+                icon={c => <X size={13} color={c} />}
+              />
+            )}
+            {selectedCategory !== 'All' && (
+              <Chip
+                label={selectedCategory}
+                active
+                onPress={() => setFilters({ ...filters, category: 'All' })}
+                icon={c => <X size={13} color={c} />}
+              />
+            )}
+            {selectedAccountIds.length > 0 && (
+              <Chip
+                label={
+                  selectedAccountIds.length === 1
+                    ? (accounts.find(a => a.id === selectedAccountIds[0])?.name ?? '1 account')
+                    : `${selectedAccountIds.length} accounts`
+                }
+                active
+                onPress={() => setFilters({ ...filters, accountIds: [] })}
+                icon={c => <X size={13} color={c} />}
+              />
+            )}
+          </ScrollView>
+        </View>
+      )}
+
+      {/* List Feed (virtualized, grouped by day) */}
+      <SectionList
+        style={styles.list}
+        sections={sections}
+        keyExtractor={item => item.id}
+        renderItem={renderTxItem}
+        renderSectionHeader={renderSectionHeader}
+        stickySectionHeadersEnabled={false}
+        ListHeaderComponent={filteredTransactions.length > 0 ? listHeader : null}
+        ListEmptyComponent={emptyState}
+        contentContainerStyle={styles.listScrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        initialNumToRender={12}
+        windowSize={11}
+      />
+
+      {/* Manual add FAB */}
+      <TouchableOpacity
+        activeOpacity={0.85}
+        style={[styles.fabWrap, glowShadow(t)]}
+        onPress={() => setModalVisible(true)}
+        accessibilityLabel="Manual Add"
+      >
+        <GradientView colors={t.gradients.hero} style={styles.fab}>
+          <Plus size={26} color="#FFFFFF" />
+        </GradientView>
+      </TouchableOpacity>
+
       {/* OVERLAY POPUP MODALS */}
 
-      {/* Accounts Multi-Select Modal */}
-      <Modal visible={activeFilterOverlay === 'accounts'} transparent animationType="fade">
+      {/* Single filter sheet: period, type, category, accounts */}
+      <Modal
+        visible={filterSheetVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setFilterSheetVisible(false)}
+      >
         <View style={styles.modalBg}>
-          <View style={styles.filterModalContent}>
+          <View style={[styles.sheet, styles.filterSheet]}>
+            <View style={styles.sheetHandle} />
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Accounts</Text>
-              <TouchableOpacity onPress={() => setActiveFilterOverlay(null)}>
-                <X size={20} color="#1f2328" />
+              <Text style={styles.modalTitle}>Filters</Text>
+              <TouchableOpacity onPress={() => setFilterSheetVisible(false)} style={styles.closeModalBtn}>
+                <X size={18} color={t.colors.text} />
               </TouchableOpacity>
             </View>
-            <TouchableOpacity 
-              style={styles.allSelectOption}
-              onPress={() => setSelectedAccountIds([])}
-            >
-              <Text style={styles.allSelectLabel}>All Accounts Combined</Text>
-              {selectedAccountIds.length === 0 && <Check size={18} color="#3b82d4" />}
-            </TouchableOpacity>
-            <ScrollView style={styles.selectorList}>
-              {accounts.map(acct => {
-                const isChecked = selectedAccountIds.includes(acct.id);
-                return (
-                  <TouchableOpacity 
-                    key={acct.id} 
-                    style={styles.selectorRowItem}
-                    onPress={() => toggleAccountFilter(acct.id)}
-                  >
-                    <View style={styles.selectorRowLeft}>
-                      <View style={[styles.selectorColorDot, { backgroundColor: acct.color }]} />
-                      <Text style={styles.selectorRowName}>{acct.name} (*{acct.number})</Text>
-                    </View>
-                    {isChecked && <Check size={18} color="#3b82d4" />}
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-            <TouchableOpacity style={styles.modalApplyBtn} onPress={() => setActiveFilterOverlay(null)}>
-              <Text style={styles.modalApplyBtnText}>Apply Account Filter</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
 
-      {/* Date Filter Modal */}
-      <Modal visible={activeFilterOverlay === 'date'} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.filterModalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Timeframe</Text>
-              <TouchableOpacity onPress={() => setActiveFilterOverlay(null)}>
-                <X size={20} color="#1f2328" />
-              </TouchableOpacity>
-            </View>
-            <ScrollView style={styles.selectorList}>
-              {(['all', 'last3m', 'last6m', 'custom'] as const).map(preset => (
-                <TouchableOpacity 
-                  key={preset} 
-                  style={styles.selectorRowItem}
-                  onPress={() => setDatePreset(preset)}
-                >
-                  <Text style={[
-                    styles.selectorRowName, 
-                    datePreset === preset && { color: '#3b82d4', fontWeight: '700' }
-                  ]}>
-                    {preset === 'all' ? 'All Time' : preset === 'last3m' ? 'Last 3 Months' : preset === 'last6m' ? 'Last 6 Months' : 'Custom Date Range'}
-                  </Text>
-                  {datePreset === preset && <Check size={18} color="#3b82d4" />}
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-            {datePreset === 'custom' && (
-              <View style={styles.customDateBox}>
-                <Text style={styles.customDateLabel}>Start Date (YYYY-MM-DD)</Text>
-                <TextInput
-                  placeholder="e.g. 2026-06-01"
-                  placeholderTextColor="#9CA3AF"
-                  value={startDate}
-                  onChangeText={setStartDate}
-                  style={styles.customDateInput}
-                  keyboardType="numeric"
-                />
-                <Text style={styles.customDateLabel}>End Date (YYYY-MM-DD)</Text>
-                <TextInput
-                  placeholder="e.g. 2026-11-30"
-                  placeholderTextColor="#9CA3AF"
-                  value={endDate}
-                  onChangeText={setEndDate}
-                  style={styles.customDateInput}
-                  keyboardType="numeric"
-                />
+            <ScrollView style={styles.filterSheetScroll} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+              {/* Period */}
+              <Text style={styles.filterSectionLabel}>Period</Text>
+              <View style={styles.optionWrap}>
+                {([
+                  { key: 'month', label: 'Month' },
+                  { key: 'last3m', label: 'Last 3 months' },
+                  { key: 'last6m', label: 'Last 6 months' },
+                  { key: 'all', label: 'All time' },
+                  { key: 'custom', label: 'Custom range' },
+                ] as const).map(opt => (
+                  <Chip
+                    key={opt.key}
+                    label={opt.label}
+                    active={draft.period === opt.key}
+                    onPress={() => setDraft(prev => ({ ...prev, period: opt.key }))}
+                    style={styles.optionChip}
+                  />
+                ))}
               </View>
-            )}
-            <TouchableOpacity style={styles.modalApplyBtn} onPress={() => setActiveFilterOverlay(null)}>
-              <Text style={styles.modalApplyBtnText}>Apply Timeframe</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+              {draft.period === 'month' && (
+                <TouchableOpacity
+                  style={styles.monthSelectRow}
+                  onPress={() => {
+                    setMonthPickerTarget('draft');
+                    setMonthPickerVisible(true);
+                  }}
+                >
+                  <Calendar size={16} color={t.colors.accent} />
+                  <Text style={styles.monthSelectText}>{formatMonthYear(new Date(draft.month))}</Text>
+                  <Text style={styles.monthSelectChange}>Change</Text>
+                </TouchableOpacity>
+              )}
+              {draft.period === 'custom' && (
+                <View style={styles.customDateBox}>
+                  <Text style={styles.label}>Start Date (YYYY-MM-DD)</Text>
+                  <TextInput
+                    placeholder="e.g. 2026-06-01"
+                    placeholderTextColor={t.colors.placeholder}
+                    value={draft.startDate}
+                    onChangeText={v => setDraft(prev => ({ ...prev, startDate: v }))}
+                    style={styles.customDateInput}
+                    keyboardType="numeric"
+                  />
+                  <Text style={styles.label}>End Date (YYYY-MM-DD)</Text>
+                  <TextInput
+                    placeholder="e.g. 2026-11-30"
+                    placeholderTextColor={t.colors.placeholder}
+                    value={draft.endDate}
+                    onChangeText={v => setDraft(prev => ({ ...prev, endDate: v }))}
+                    style={styles.customDateInput}
+                    keyboardType="numeric"
+                  />
+                </View>
+              )}
 
-      {/* Category Modal */}
-      <Modal visible={activeFilterOverlay === 'category'} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.filterModalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Category</Text>
-              <TouchableOpacity onPress={() => setActiveFilterOverlay(null)}>
-                <X size={20} color="#1f2328" />
+              {/* Type */}
+              <Text style={styles.filterSectionLabel}>Type</Text>
+              <View style={styles.optionWrap}>
+                {([
+                  { key: 'All', label: 'All' },
+                  { key: 'debit', label: 'Expenses' },
+                  { key: 'credit', label: 'Income' },
+                ] as const).map(opt => (
+                  <Chip
+                    key={opt.key}
+                    label={opt.label}
+                    active={draft.type === opt.key}
+                    onPress={() =>
+                      setDraft(prev => {
+                        const keep =
+                          prev.category === 'All' ||
+                          opt.key === 'All' ||
+                          categoriesFor(opt.key).includes(prev.category);
+                        return { ...prev, type: opt.key, category: keep ? prev.category : 'All' };
+                      })
+                    }
+                    style={styles.optionChip}
+                  />
+                ))}
+              </View>
+
+              {/* Category */}
+              <Text style={styles.filterSectionLabel}>Category</Text>
+              <View style={styles.optionWrap}>
+                <Chip
+                  label="All"
+                  active={draft.category === 'All'}
+                  onPress={() => setDraft(prev => ({ ...prev, category: 'All' }))}
+                  style={styles.optionChip}
+                />
+                {filterCategoryOptions.map(cat => (
+                  <Chip
+                    key={cat}
+                    label={cat}
+                    active={draft.category === cat}
+                    onPress={() => setDraft(prev => ({ ...prev, category: cat }))}
+                    style={styles.optionChip}
+                    icon={c => (
+                      <View style={[styles.optionDot, { backgroundColor: draft.category === cat ? c : getCategoryColor(cat) }]} />
+                    )}
+                  />
+                ))}
+              </View>
+
+              {/* Accounts (multi-select) */}
+              {accounts.length > 0 && (
+                <>
+                  <Text style={styles.filterSectionLabel}>Accounts</Text>
+                  <View style={styles.optionWrap}>
+                    <Chip
+                      label="All accounts"
+                      active={draft.accountIds.length === 0}
+                      onPress={() => setDraft(prev => ({ ...prev, accountIds: [] }))}
+                      style={styles.optionChip}
+                    />
+                    {accounts.map(acct => {
+                      const on = draft.accountIds.includes(acct.id);
+                      return (
+                        <Chip
+                          key={acct.id}
+                          label={`${acct.name} •${acct.number}`}
+                          active={on}
+                          onPress={() => toggleAccountFilter(acct.id)}
+                          style={styles.optionChip}
+                          icon={c => (on ? <Check size={13} color={c} /> : <View style={[styles.optionDot, { backgroundColor: acct.color }]} />)}
+                        />
+                      );
+                    })}
+                  </View>
+                </>
+              )}
+            </ScrollView>
+
+            <View style={styles.filterActions}>
+              <TouchableOpacity style={styles.resetBtn} onPress={() => setDraft(defaultLedgerFilters())}>
+                <RotateCcw size={15} color={t.colors.text} />
+                <Text style={styles.resetBtnText}>Reset</Text>
               </TouchableOpacity>
-            </View>
-            <ScrollView style={styles.selectorList}>
-              <TouchableOpacity 
-                style={styles.selectorRowItem}
+              <GradientButton
+                title="Apply filters"
                 onPress={() => {
-                  setSelectedCategory('All');
-                  setActiveFilterOverlay(null);
+                  setFilters(draft);
+                  setFilterSheetVisible(false);
                 }}
-              >
-                <Text style={[styles.selectorRowName, selectedCategory === 'All' && { color: '#3b82d4', fontWeight: '700' }]}>
-                  All Categories
-                </Text>
-                {selectedCategory === 'All' && <Check size={18} color="#3b82d4" />}
-              </TouchableOpacity>
-              {categories.map(cat => (
-                <TouchableOpacity 
-                  key={cat} 
-                  style={styles.selectorRowItem}
-                  onPress={() => {
-                    setSelectedCategory(cat);
-                    setActiveFilterOverlay(null);
-                  }}
-                >
-                  <Text style={[styles.selectorRowName, selectedCategory === cat && { color: '#3b82d4', fontWeight: '700' }]}>
-                    {cat}
-                  </Text>
-                  {selectedCategory === cat && <Check size={18} color="#3b82d4" />}
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Spend Type Filter Modal */}
-      <Modal visible={activeFilterOverlay === 'type'} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.filterModalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Spends Type</Text>
-              <TouchableOpacity onPress={() => setActiveFilterOverlay(null)}>
-                <X size={20} color="#1f2328" />
-              </TouchableOpacity>
+                style={styles.applyBtn}
+                height={50}
+              />
             </View>
-            <ScrollView style={styles.selectorList}>
-              {([
-                { key: 'All', label: 'All Spends (Income + Expenses)' },
-                { key: 'debit', label: 'Expenses Only' },
-                { key: 'credit', label: 'Income Only' }
-              ] as const).map(item => (
-                <TouchableOpacity 
-                  key={item.key} 
-                  style={styles.selectorRowItem}
-                  onPress={() => {
-                    setSelectedType(item.key);
-                    setActiveFilterOverlay(null);
-                  }}
-                >
-                  <Text style={[styles.selectorRowName, selectedType === item.key && { color: '#3b82d4', fontWeight: '700' }]}>
-                    {item.label}
-                  </Text>
-                  {selectedType === item.key && <Check size={18} color="#3b82d4" />}
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
           </View>
         </View>
+
+        {/* Month picker opened from inside the sheet */}
+        <MonthPickerModal
+          visible={monthPickerVisible && monthPickerTarget === 'draft'}
+          value={new Date(draft.month)}
+          onSelect={m => setDraft(prev => ({ ...prev, period: 'month', month: startOfMonth(m).toISOString() }))}
+          onClose={() => setMonthPickerVisible(false)}
+        />
       </Modal>
 
-      {/* Modal for manual transaction adding */}
+      {/* Month picker opened from the period bar */}
+      <MonthPickerModal
+        visible={monthPickerVisible && monthPickerTarget === 'applied'}
+        value={viewMonth}
+        onSelect={m => setFilters({ ...filters, period: 'month', month: startOfMonth(m).toISOString() })}
+        onClose={() => setMonthPickerVisible(false)}
+      />
+
+      {/* Modal for manual transaction adding (bottom sheet) */}
       <Modal
         animationType="slide"
         transparent={true}
@@ -579,46 +928,49 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
         onRequestClose={() => setModalVisible(false)}
       >
         <View style={styles.modalBg}>
-          <View style={styles.modalContent}>
-            
+          <View style={[styles.sheet, styles.formSheet]}>
+            <View style={styles.sheetHandle} />
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Add Transaction</Text>
               <TouchableOpacity onPress={() => setModalVisible(false)} style={styles.closeModalBtn}>
-                <X size={20} color="#1f2328" />
+                <X size={18} color={t.colors.text} />
               </TouchableOpacity>
             </View>
 
-            <ScrollView contentContainerStyle={styles.modalFormScroll}>
-              
+            <ScrollView contentContainerStyle={styles.modalFormScroll} keyboardShouldPersistTaps="handled">
+
               {/* Expense/Income type */}
               <Text style={styles.label}>Transaction Type</Text>
-              <View style={styles.formTypeRow}>
-                <TouchableOpacity 
-                  style={[styles.formTypeBtn, type === 'debit' && styles.formTypeBtnActiveDebit]}
+              <View style={styles.segTrack}>
+                <TouchableOpacity
+                  style={[styles.segBtn, type === 'debit' && styles.segBtnActiveDebit]}
                   onPress={() => {
                     setType('debit');
-                    if (category === 'Income') setCategory(categories[0] || 'Others');
+                    if (!categories.includes(category)) setCategory(categories[0] || 'Others');
                   }}
                 >
-                  <Text style={[styles.formTypeText, type === 'debit' && styles.formTypeTextActive]}>Expense (Debit)</Text>
+                  <ArrowUpRight size={14} color={type === 'debit' ? t.colors.debit : t.colors.textMuted} />
+                  <Text style={[styles.segText, type === 'debit' && { color: t.colors.debit }]}>Expense (Debit)</Text>
                 </TouchableOpacity>
-                <TouchableOpacity 
-                  style={[styles.formTypeBtn, type === 'credit' && styles.formTypeBtnActiveCredit]}
+                <TouchableOpacity
+                  style={[styles.segBtn, type === 'credit' && styles.segBtnActiveCredit]}
                   onPress={() => {
                     setType('credit');
-                    setCategory('Income');
+                    if (!incomeCategories.includes(category)) setCategory('Income');
                   }}
                 >
-                  <Text style={[styles.formTypeText, type === 'credit' && styles.formTypeTextActive]}>Income (Credit)</Text>
+                  <ArrowDownLeft size={14} color={type === 'credit' ? t.colors.credit : t.colors.textMuted} />
+                  <Text style={[styles.segText, type === 'credit' && { color: t.colors.credit }]}>Income (Credit)</Text>
                 </TouchableOpacity>
               </View>
 
               {/* Amount Input */}
               <Text style={styles.label}>Amount (INR)</Text>
               <View style={styles.inputContainer}>
+                <Text style={styles.inputPrefix}>₹</Text>
                 <TextInput
                   placeholder="e.g. 1500"
-                  placeholderTextColor="#8E8E93"
+                  placeholderTextColor={t.colors.placeholder}
                   value={amount}
                   onChangeText={setAmount}
                   style={styles.formInput}
@@ -631,31 +983,32 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
               <View style={styles.inputContainer}>
                 <TextInput
                   placeholder="e.g. Reliance Fresh, Rent, etc."
-                  placeholderTextColor="#8E8E93"
+                  placeholderTextColor={t.colors.placeholder}
                   value={merchant}
                   onChangeText={setMerchant}
                   style={styles.formInput}
                 />
               </View>
 
-              {/* Account Link Dropdown list */}
+              {/* Account Link selector */}
               <Text style={styles.label}>Link Account / Credit Card (Optional)</Text>
               <View style={styles.pickerSelectorContainer}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pickerSelectorScroll}>
-                  <TouchableOpacity 
+                  <TouchableOpacity
                     style={[styles.pickerSelectorItem, accountId === '' && styles.pickerSelectorItemActive]}
                     onPress={() => setAccountId('')}
                   >
                     <Text style={[styles.pickerSelectorItemText, accountId === '' && styles.pickerSelectorItemTextActive]}>Cash spend / Unlinked</Text>
                   </TouchableOpacity>
                   {accounts.map(acct => (
-                    <TouchableOpacity 
+                    <TouchableOpacity
                       key={acct.id}
-                      style={[styles.pickerSelectorItem, accountId === acct.id && [styles.pickerSelectorItemActive, { backgroundColor: acct.color }]]}
+                      style={[styles.pickerSelectorItem, accountId === acct.id && [styles.pickerSelectorItemActive, { backgroundColor: acct.color, borderColor: acct.color }]]}
                       onPress={() => setAccountId(acct.id)}
                     >
+                      {accountId !== acct.id && <View style={[styles.pickerAcctDot, { backgroundColor: acct.color }]} />}
                       <Text style={[styles.pickerSelectorItemText, accountId === acct.id && styles.pickerSelectorItemTextActive]}>
-                        {acct.name} (*{acct.number})
+                        {acct.type === 'cash' ? acct.name : `${acct.name} (*${acct.number})`}
                       </Text>
                     </TouchableOpacity>
                   ))}
@@ -663,16 +1016,17 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
               </View>
 
               {/* Category Picker list */}
-              {type === 'debit' && (
+              {(
                 <>
-                  <Text style={styles.label}>Select Category</Text>
+                  <Text style={styles.label}>{type === 'credit' ? 'Income Category' : 'Select Category'}</Text>
                   <View style={styles.categoryPickerRow}>
-                    {categories.filter(c => c !== 'Income').map(cat => (
+                    {categoriesFor(type).map(cat => (
                       <TouchableOpacity
                         key={cat}
                         style={[styles.catPickerItem, category === cat && styles.catPickerItemActive]}
                         onPress={() => setCategory(cat)}
                       >
+                        <View style={[styles.catPickerDot, { backgroundColor: category === cat ? t.colors.onAccent : getCategoryColor(cat) }]} />
                         <Text style={[styles.catPickerItemText, category === cat && styles.catPickerItemTextActive]}>{cat}</Text>
                       </TouchableOpacity>
                     ))}
@@ -681,9 +1035,12 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
               )}
 
               {/* Save Button */}
-              <TouchableOpacity style={styles.saveBtn} onPress={handleSaveTransaction}>
-                <Text style={styles.saveBtnText}>Save Transaction</Text>
-              </TouchableOpacity>
+              <GradientButton
+                title="Save Transaction"
+                onPress={handleSaveTransaction}
+                icon={<Check size={18} color="#FFFFFF" />}
+                style={styles.saveBtn}
+              />
 
             </ScrollView>
           </View>
@@ -698,28 +1055,28 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
         onRequestClose={() => setReclassifyModalVisible(false)}
       >
         <View style={styles.modalBg}>
-          <View style={styles.modalContent}>
-            
+          <View style={[styles.sheet, styles.formSheet]}>
+            <View style={styles.sheetHandle} />
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Reclassify Category</Text>
               <TouchableOpacity onPress={() => setReclassifyModalVisible(false)} style={styles.closeModalBtn}>
-                <X size={20} color="#1f2328" />
+                <X size={18} color={t.colors.text} />
               </TouchableOpacity>
             </View>
 
-            <ScrollView contentContainerStyle={{ padding: 16 }}>
-              <Text style={styles.label}>Select New Category</Text>
+            <ScrollView contentContainerStyle={styles.reclassifyScroll}>
+              <Text style={styles.label}>
+                {reclassifyTx?.type === 'credit' ? 'Income categories' : 'Expense categories'}
+              </Text>
               <View style={styles.reclassifyGrid}>
-                {categories.map(cat => (
+                {reclassifyOptions.map(cat => (
                   <TouchableOpacity
                     key={cat}
                     style={styles.reclassifyItem}
                     onPress={() => handleReclassify(cat)}
                   >
-                    <View style={styles.reclassifyIconWrapper}>
-                      {getCategoryIcon(cat, 16)}
-                    </View>
-                    <Text style={styles.reclassifyText}>{cat}</Text>
+                    <CategoryIcon category={cat} size={38} />
+                    <Text style={styles.reclassifyText} numberOfLines={1}>{cat}</Text>
                   </TouchableOpacity>
                 ))}
               </View>
@@ -732,534 +1089,678 @@ export default function TransactionsScreen({ onNavigate }: TransactionsScreenPro
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#F7F8FA',
-  },
-  headerArea: {
-    padding: 16,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  searchBox: {
-    flex: 1,
-    flexDirection: 'row',
-    backgroundColor: '#F3F4F6',
-    borderRadius: 8,
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    height: 40,
-    marginRight: 10,
-  },
-  searchIcon: {
-    marginRight: 8,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 14,
-    color: '#1f2328',
-    padding: 0,
-    fontWeight: '500',
-  },
-  addBtn: {
-    backgroundColor: '#1f2328',
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    height: 40,
-    borderRadius: 8,
-  },
-  addBtnText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 12.5,
-    marginLeft: 4,
-  },
-  // Compact filter bar layout
-  compactFilterBar: {
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  filterScroll: {
-    paddingHorizontal: 16,
-    columnGap: 8,
-  },
-  trendButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#3b82d4',
-    borderRadius: 15,
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    columnGap: 4,
-  },
-  trendButtonText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  filterBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F3F4F6',
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 15,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    columnGap: 4,
-  },
-  filterBadgeActive: {
-    borderColor: '#3b82d4',
-    backgroundColor: '#3b82d410',
-  },
-  filterBadgeLabel: {
-    fontSize: 11,
-    color: '#57606a',
-    fontWeight: '600',
-  },
-  filterBadgeLabelActive: {
-    color: '#3b82d4',
-    fontWeight: '700',
-  },
-  listContainer: {
-    flex: 1,
-  },
-  listScrollContent: {
-    padding: 16,
-  },
-  emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingTop: 80,
-  },
-  emptyText: {
-    color: '#57606a',
-    fontSize: 13.5,
-    fontWeight: '600',
-    marginTop: 10,
-    marginBottom: 16,
-  },
-  resetFiltersBtn: {
-    borderWidth: 1.5,
-    borderColor: '#3b82d4',
-    borderRadius: 6,
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    backgroundColor: '#FFFFFF',
-  },
-  resetFiltersBtnText: {
-    color: '#3b82d4',
-    fontSize: 12.5,
-    fontWeight: '700',
-  },
-  // Timeline transactions item styling
-  txItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    padding: 14,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  txLeft: {
-    flexDirection: 'row',
-    flex: 0.7,
-  },
-  txIconContainer: {
-    width: 36,
-    height: 36,
-    borderRadius: 8,
-    backgroundColor: '#F1F3F5',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 10,
-    marginTop: 2,
-  },
-  txInfo: {
-    flex: 1,
-  },
-  merchantRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    marginBottom: 4,
-  },
-  txMerchant: {
-    fontSize: 13.5,
-    fontWeight: '700',
-    color: '#1f2328',
-    marginRight: 6,
-  },
-  badge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  manualBadge: {
-    backgroundColor: '#E6F0FA',
-  },
-  smsBadge: {
-    backgroundColor: '#FFF1E6',
-  },
-  badgeText: {
-    fontSize: 8.5,
-    fontWeight: '700',
-    color: '#57606a',
-    textTransform: 'uppercase',
-  },
-  txDate: {
-    fontSize: 11,
-    color: '#57606a',
-    fontWeight: '500',
-    marginBottom: 4,
-  },
-  acctBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 6,
-    paddingVertical: 2.5,
-    borderRadius: 4,
-    alignSelf: 'flex-start',
-    marginBottom: 6,
-    backgroundColor: '#F3F4F6',
-  },
-  acctBadgeText: {
-    fontSize: 10,
-    color: '#57606a',
-    fontWeight: '600',
-    marginLeft: 4,
-  },
-  smsPreview: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    backgroundColor: '#FAF8F5',
-    borderWidth: 1,
-    borderColor: '#F3E8DB',
-    padding: 6,
-    borderRadius: 6,
-    marginTop: 4,
-  },
-  smsPreviewText: {
-    fontSize: 10,
-    color: '#7c5427',
-    fontStyle: 'italic',
-    flex: 1,
-    lineHeight: 14,
-  },
-  txRight: {
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    flex: 0.3,
-  },
-  txAmount: {
-    fontSize: 13.5,
-    fontWeight: '800',
-  },
-  greenAmount: {
-    color: '#2ECC71',
-  },
-  redAmount: {
-    color: '#EF4444',
-  },
-  reclassifyBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F3F4F6',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 12,
-    marginTop: 4,
-  },
-  txCategory: {
-    fontSize: 10.5,
-    color: '#57606a',
-    fontWeight: '600',
-  },
-  deleteBtn: {
-    padding: 4,
-    marginTop: 8,
-  },
-  // Modal architecture styling
-  modalBg: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.4)',
-    justifyContent: 'flex-end',
-  },
-  filterModalContent: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-    padding: 18,
-    maxHeight: '75%',
-  },
-  modalContent: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
-    maxHeight: '85%',
-    paddingBottom: 24,
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 16,
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  modalTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#1F2328',
-  },
-  closeModalBtn: {
-    padding: 4,
-  },
-  modalFormScroll: {
-    padding: 16,
-  },
-  label: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#57606a',
-    marginBottom: 8,
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
-  },
-  formTypeRow: {
-    flexDirection: 'row',
-    marginBottom: 16,
-  },
-  formTypeBtn: {
-    flex: 1,
-    height: 40,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#F3F4F6',
-    borderRadius: 8,
-    marginHorizontal: 4,
-  },
-  formTypeBtnActiveDebit: {
-    backgroundColor: '#FFEBEE',
-    borderWidth: 1,
-    borderColor: '#EF4444',
-  },
-  formTypeBtnActiveCredit: {
-    backgroundColor: '#EAF9EE',
-    borderWidth: 1,
-    borderColor: '#2ECC71',
-  },
-  formTypeText: {
-    fontSize: 12.5,
-    color: '#57606a',
-    fontWeight: '600',
-  },
-  formTypeTextActive: {
-    color: '#1f2328',
-    fontWeight: '700',
-  },
-  inputContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 8,
-    height: 40,
-    paddingHorizontal: 12,
-    marginBottom: 16,
-    backgroundColor: '#FAF8FA',
-  },
-  formInput: {
-    flex: 1,
-    fontSize: 13.5,
-    color: '#1f2328',
-    padding: 0,
-    fontWeight: '600',
-  },
-  pickerSelectorContainer: {
-    marginBottom: 16,
-  },
-  pickerSelectorScroll: {
-    columnGap: 8,
-  },
-  pickerSelectorItem: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 15,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    backgroundColor: '#F3F4F6',
-  },
-  pickerSelectorItemActive: {
-    backgroundColor: '#1F2328',
-    borderColor: '#1F2328',
-  },
-  pickerSelectorItemText: {
-    fontSize: 11.5,
-    color: '#57606a',
-    fontWeight: '600',
-  },
-  pickerSelectorItemTextActive: {
-    color: '#FFFFFF',
-  },
-  categoryPickerRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginBottom: 16,
-  },
-  catPickerItem: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 15,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    margin: 4,
-    backgroundColor: '#FFFFFF',
-  },
-  catPickerItemActive: {
-    backgroundColor: '#3b82d4',
-    borderColor: '#3b82d4',
-  },
-  catPickerItemText: {
-    fontSize: 11.5,
-    color: '#57606a',
-    fontWeight: '600',
-  },
-  catPickerItemTextActive: {
-    color: '#FFFFFF',
-  },
-  saveBtn: {
-    backgroundColor: '#1f2328',
-    height: 44,
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: 12,
-  },
-  saveBtnText: {
-    color: '#FFFFFF',
-    fontSize: 13.5,
-    fontWeight: '700',
-  },
-  reclassifyGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    columnGap: 12,
-    rowGap: 12,
-    justifyContent: 'center',
-    paddingVertical: 10,
-  },
-  reclassifyItem: {
-    width: '28%',
-    backgroundColor: '#FAF8FA',
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 8,
-    padding: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  reclassifyIconWrapper: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: '#F3F4F6',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 6,
-  },
-  reclassifyText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#1f2328',
-    textAlign: 'center',
-  },
-  // Overlay select modal styling
-  allSelectOption: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1.5,
-    borderColor: '#E5E7EB',
-    marginBottom: 8,
-  },
-  allSelectLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#1F2328',
-  },
-  selectorList: {
-    maxHeight: 220,
-  },
-  selectorRowItem: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F3F4F6',
-  },
-  selectorRowLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  selectorColorDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    marginRight: 10,
-  },
-  selectorRowName: {
-    fontSize: 13,
-    fontWeight: '500',
-    color: '#1F2328',
-  },
-  modalApplyBtn: {
-    backgroundColor: '#1F2328',
-    height: 42,
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: 18,
-  },
-  modalApplyBtnText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  customDateBox: {
-    paddingVertical: 10,
-    rowGap: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#E5E7EB',
-    marginTop: 10,
-  },
-  customDateLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#57606a',
-  },
-  customDateInput: {
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 6,
-    height: 36,
-    paddingHorizontal: 10,
-    fontSize: 12.5,
-    color: '#1F2328',
-    backgroundColor: '#F9FAFB',
-    fontWeight: '600',
-  },
-});
+const makeStyles = (t: Theme) =>
+  StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: t.colors.bg,
+    },
+    titleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 18,
+      paddingTop: 14,
+    },
+    h1: {
+      fontSize: 26,
+      fontWeight: '700',
+      letterSpacing: -0.5,
+      color: t.colors.text,
+    },
+    filterBtn: {
+      width: 42,
+      height: 42,
+      borderRadius: t.radius.md,
+      backgroundColor: t.colors.surface,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    filterBtnActive: { borderColor: t.colors.accent, backgroundColor: t.colors.accentSoft },
+    filterBadge: {
+      position: 'absolute',
+      top: -5,
+      right: -5,
+      minWidth: 18,
+      height: 18,
+      borderRadius: 9,
+      paddingHorizontal: 4,
+      backgroundColor: t.colors.accent,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 2,
+      borderColor: t.colors.bg,
+    },
+    filterBadgeText: { color: t.colors.onAccent, fontSize: 10, fontWeight: '800' },
+    periodBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginHorizontal: 18,
+      marginTop: 12,
+      marginBottom: 4,
+      backgroundColor: t.colors.surface,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.lg,
+      padding: 4,
+    },
+    periodArrow: {
+      width: 38,
+      height: 38,
+      borderRadius: 12,
+      backgroundColor: t.colors.surface2,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    periodArrowDisabled: { opacity: 0.35 },
+    periodCenter: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 38 },
+    periodText: { fontSize: 14.5, fontWeight: '700', color: t.colors.text, marginHorizontal: 7 },
+    periodReset: {
+      height: 38,
+      paddingHorizontal: 12,
+      borderRadius: 12,
+      backgroundColor: t.colors.accentSoft,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    periodResetText: { fontSize: 12.5, fontWeight: '700', color: t.colors.accent },
+    filterSheet: { maxHeight: '88%' },
+    filterSheetScroll: { flexGrow: 0 },
+    filterSectionLabel: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      textTransform: 'uppercase',
+      letterSpacing: 0.8,
+      marginTop: 14,
+      marginBottom: 8,
+    },
+    optionWrap: { flexDirection: 'row', flexWrap: 'wrap' },
+    optionChip: { marginBottom: 8 },
+    optionDot: { width: 9, height: 9, borderRadius: 3 },
+    monthSelectRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.md,
+      paddingHorizontal: 14,
+      height: 46,
+      marginTop: 2,
+    },
+    monthSelectText: { flex: 1, marginLeft: 8, fontSize: 14.5, fontWeight: '700', color: t.colors.text },
+    monthSelectChange: { fontSize: 13, fontWeight: '700', color: t.colors.link },
+    filterActions: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
+    resetBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      height: 50,
+      paddingHorizontal: 18,
+      borderRadius: t.radius.lg,
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      marginRight: 10,
+    },
+    resetBtnText: { marginLeft: 6, fontSize: 14, fontWeight: '700', color: t.colors.text },
+    applyBtn: { flex: 1 },
+    titleActions: { flexDirection: 'row', alignItems: 'center' },
+    titleActionGap: { marginRight: 10 },
+    trendBtnWrap: {
+      borderRadius: t.radius.md,
+    },
+    trendBtn: {
+      width: 42,
+      height: 42,
+      borderRadius: t.radius.md,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    searchBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginHorizontal: 18,
+      marginTop: 14,
+      paddingHorizontal: 14,
+      height: 48,
+      borderRadius: 16,
+      backgroundColor: t.colors.surface,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      columnGap: 10,
+    },
+    searchInput: {
+      flex: 1,
+      fontSize: 14,
+      color: t.colors.text,
+      padding: 0,
+      fontWeight: '500',
+    },
+    filterScroll: {
+      paddingHorizontal: 18,
+      paddingTop: 12,
+      paddingBottom: 4,
+    },
+    list: {
+      flex: 1,
+    },
+    listScrollContent: {
+      paddingHorizontal: 18,
+      paddingTop: 10,
+      paddingBottom: 100,
+      flexGrow: 1,
+    },
+    // Spent / Received tiles
+    summaryRow: {
+      flexDirection: 'row',
+      columnGap: 10,
+      marginBottom: 2,
+    },
+    summaryTile: {
+      flex: 1,
+      paddingVertical: 12,
+      paddingHorizontal: 14,
+    },
+    summaryLabelRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      columnGap: 7,
+    },
+    summaryIcon: {
+      width: 22,
+      height: 22,
+      borderRadius: 7,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    summaryLabel: {
+      fontSize: 12,
+      color: t.colors.textMuted,
+      fontWeight: '500',
+    },
+    summaryValue: {
+      fontSize: 19,
+      fontWeight: '700',
+      letterSpacing: -0.5,
+      marginTop: 6,
+    },
+    // Day groups
+    dayHeader: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginTop: 18,
+      marginBottom: 8,
+      marginHorizontal: 2,
+    },
+    dayLabel: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      textTransform: 'uppercase',
+      letterSpacing: 0.8,
+    },
+    dayNet: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      letterSpacing: 0.3,
+    },
+    // A day group is drawn as one card: each row is a slice of it
+    rowShell: {
+      backgroundColor: t.colors.surface,
+      borderLeftWidth: 1,
+      borderRightWidth: 1,
+      borderColor: t.colors.border,
+      paddingHorizontal: 14,
+    },
+    rowShellFirst: {
+      borderTopWidth: 1,
+      borderTopLeftRadius: t.radius.xl,
+      borderTopRightRadius: t.radius.xl,
+      paddingTop: 2,
+    },
+    rowShellLast: {
+      borderBottomWidth: 1,
+      borderBottomLeftRadius: t.radius.xl,
+      borderBottomRightRadius: t.radius.xl,
+      paddingBottom: 2,
+    },
+    txItem: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      paddingVertical: 12,
+      columnGap: 12,
+    },
+    txItemDivider: {
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: t.colors.border,
+    },
+    txInfo: {
+      flex: 1,
+      minWidth: 0,
+    },
+    merchantRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginTop: 1,
+    },
+    txMerchant: {
+      flexShrink: 1,
+      fontSize: 14.5,
+      fontWeight: '600',
+      color: t.colors.text,
+      marginRight: 6,
+    },
+    sourceBadge: {
+      paddingHorizontal: 6,
+      paddingVertical: 1.5,
+      borderRadius: t.radius.pill,
+    },
+    sourceBadgeText: {
+      fontSize: 9,
+      fontWeight: '700',
+      textTransform: 'uppercase',
+      letterSpacing: 0.4,
+    },
+    metaRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      flexWrap: 'wrap',
+      marginTop: 5,
+    },
+    categoryBadge: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: t.radius.pill,
+    },
+    categoryBadgeText: {
+      fontSize: 11.5,
+      fontWeight: '700',
+    },
+    categoryChevron: {
+      marginLeft: 2,
+    },
+    acctMeta: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      flexShrink: 1,
+      columnGap: 4,
+    },
+    metaDot: {
+      fontSize: 12,
+      color: t.colors.textMuted,
+      marginHorizontal: 4,
+    },
+    acctColorDot: {
+      width: 7,
+      height: 7,
+      borderRadius: 4,
+    },
+    acctMetaText: {
+      flexShrink: 1,
+      fontSize: 12,
+      fontWeight: '600',
+      color: t.colors.textMuted,
+    },
+    smsPreview: {
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderTopLeftRadius: 12,
+      borderTopRightRadius: 12,
+      borderBottomRightRadius: 12,
+      borderBottomLeftRadius: 4,
+      paddingVertical: 6,
+      paddingHorizontal: 9,
+      marginTop: 7,
+    },
+    smsPreviewText: {
+      fontSize: 11,
+      color: t.colors.textMuted,
+      lineHeight: 15,
+    },
+    txRight: {
+      alignItems: 'flex-end',
+      maxWidth: '38%',
+    },
+    txAmount: {
+      fontSize: 14.5,
+      fontWeight: '700',
+      letterSpacing: -0.5,
+      marginTop: 1,
+    },
+    txAmountExcluded: {
+      textDecorationLine: 'line-through',
+    },
+    countToggle: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginTop: 5,
+      paddingLeft: 3,
+      paddingRight: 7,
+      paddingVertical: 3,
+      borderRadius: t.radius.pill,
+    },
+    countToggleTrack: {
+      width: 22,
+      height: 13,
+      borderRadius: 7,
+      padding: 2,
+      justifyContent: 'center',
+    },
+    countToggleKnob: {
+      width: 9,
+      height: 9,
+      borderRadius: 5,
+      backgroundColor: '#FFFFFF',
+    },
+    countToggleKnobOn: {
+      alignSelf: 'flex-end',
+    },
+    countToggleText: {
+      marginLeft: 5,
+      fontSize: 9.5,
+      fontWeight: '700',
+      textTransform: 'uppercase',
+    },
+    txTime: {
+      fontSize: 11.5,
+      color: t.colors.textFaint,
+      marginTop: 4,
+    },
+    deleteBtn: {
+      marginTop: 8,
+      width: 28,
+      height: 28,
+      borderRadius: 9,
+      backgroundColor: t.colors.debitSoft,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    // Empty state
+    emptyContainer: {
+      flex: 1,
+      justifyContent: 'center',
+      alignItems: 'center',
+      paddingTop: 70,
+    },
+    emptyIconTile: {
+      width: 60,
+      height: 60,
+      borderRadius: 20,
+      backgroundColor: t.colors.surface2,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    emptyText: {
+      color: t.colors.textMuted,
+      fontSize: 14,
+      fontWeight: '600',
+      marginTop: 12,
+      marginBottom: 16,
+    },
+    resetFiltersBtn: {
+      borderWidth: 1,
+      borderColor: t.colors.accent,
+      borderRadius: t.radius.pill,
+      paddingVertical: 9,
+      paddingHorizontal: 18,
+      backgroundColor: t.colors.accentSoft,
+    },
+    resetFiltersBtnText: {
+      color: t.colors.accent,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    // FAB
+    fabWrap: {
+      position: 'absolute',
+      right: 20,
+      bottom: 20,
+      borderRadius: 20,
+    },
+    fab: {
+      width: 58,
+      height: 58,
+      borderRadius: 20,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    // Modal / bottom-sheet styling
+    modalBg: {
+      flex: 1,
+      backgroundColor: t.colors.overlay,
+      justifyContent: 'flex-end',
+    },
+    sheet: {
+      backgroundColor: t.colors.surface,
+      borderTopLeftRadius: t.radius.xxl,
+      borderTopRightRadius: t.radius.xxl,
+      paddingHorizontal: 18,
+      paddingBottom: 24,
+      maxHeight: '75%',
+    },
+    formSheet: {
+      maxHeight: '88%',
+    },
+    sheetHandle: {
+      alignSelf: 'center',
+      width: 40,
+      height: 5,
+      borderRadius: 3,
+      backgroundColor: t.colors.border,
+      marginTop: 10,
+    },
+    modalHeader: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      paddingTop: 12,
+      paddingBottom: 12,
+    },
+    modalTitle: {
+      fontSize: 17,
+      fontWeight: '700',
+      color: t.colors.text,
+    },
+    closeModalBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 11,
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    modalFormScroll: {
+      paddingBottom: 8,
+    },
+    label: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      marginTop: 12,
+      marginBottom: 8,
+      marginHorizontal: 2,
+      textTransform: 'uppercase',
+      letterSpacing: 0.8,
+    },
+    segTrack: {
+      flexDirection: 'row',
+      backgroundColor: t.colors.bg2,
+      borderRadius: t.radius.md,
+      padding: 4,
+      columnGap: 4,
+    },
+    segBtn: {
+      flex: 1,
+      height: 40,
+      flexDirection: 'row',
+      justifyContent: 'center',
+      alignItems: 'center',
+      borderRadius: 11,
+      borderWidth: 1,
+      borderColor: 'transparent',
+      columnGap: 6,
+    },
+    segBtnActiveDebit: {
+      backgroundColor: t.colors.debitSoft,
+      borderColor: t.colors.debit,
+    },
+    segBtnActiveCredit: {
+      backgroundColor: t.colors.creditSoft,
+      borderColor: t.colors.credit,
+    },
+    segText: {
+      fontSize: 13,
+      color: t.colors.textMuted,
+      fontWeight: '700',
+    },
+    inputContainer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.md,
+      height: 48,
+      paddingHorizontal: 14,
+      backgroundColor: t.colors.surface2,
+    },
+    inputPrefix: {
+      fontSize: 15,
+      fontWeight: '700',
+      color: t.colors.textMuted,
+      marginRight: 6,
+    },
+    formInput: {
+      flex: 1,
+      fontSize: 14.5,
+      color: t.colors.text,
+      padding: 0,
+      fontWeight: '600',
+    },
+    pickerSelectorContainer: {
+      marginHorizontal: -18,
+    },
+    pickerSelectorScroll: {
+      paddingHorizontal: 18,
+      columnGap: 8,
+    },
+    pickerSelectorItem: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 13,
+      paddingVertical: 8,
+      borderRadius: t.radius.pill,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      backgroundColor: t.colors.surface2,
+    },
+    pickerSelectorItemActive: {
+      backgroundColor: t.colors.accent,
+      borderColor: t.colors.accent,
+    },
+    pickerAcctDot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      marginRight: 6,
+    },
+    pickerSelectorItemText: {
+      fontSize: 12.5,
+      color: t.colors.text,
+      fontWeight: '600',
+    },
+    pickerSelectorItemTextActive: {
+      color: t.colors.onAccent,
+    },
+    categoryPickerRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      columnGap: 8,
+      rowGap: 8,
+    },
+    catPickerItem: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      borderRadius: t.radius.pill,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      backgroundColor: t.colors.surface2,
+    },
+    catPickerItemActive: {
+      backgroundColor: t.colors.accent,
+      borderColor: t.colors.accent,
+    },
+    catPickerDot: {
+      width: 8,
+      height: 8,
+      borderRadius: 3,
+      marginRight: 6,
+    },
+    catPickerItemText: {
+      fontSize: 12.5,
+      color: t.colors.text,
+      fontWeight: '600',
+    },
+    catPickerItemTextActive: {
+      color: t.colors.onAccent,
+    },
+    saveBtn: {
+      marginTop: 22,
+    },
+    reclassifyScroll: {
+      paddingBottom: 8,
+    },
+    reclassifyGrid: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      justifyContent: 'space-between',
+      rowGap: 10,
+      paddingTop: 2,
+    },
+    reclassifyItem: {
+      width: '31.5%',
+      backgroundColor: t.colors.surface2,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.lg,
+      paddingVertical: 12,
+      paddingHorizontal: 6,
+      alignItems: 'center',
+      justifyContent: 'center',
+      rowGap: 8,
+    },
+    reclassifyText: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: t.colors.text,
+      textAlign: 'center',
+    },
+    // Overlay select modal styling
+    customDateBox: {
+      paddingTop: 4,
+      marginTop: 6,
+    },
+    customDateInput: {
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      borderRadius: t.radius.md,
+      height: 46,
+      paddingHorizontal: 14,
+      fontSize: 14,
+      color: t.colors.text,
+      backgroundColor: t.colors.surface2,
+      fontWeight: '600',
+    },
+  });

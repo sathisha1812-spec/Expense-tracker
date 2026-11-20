@@ -1,39 +1,75 @@
 import React, { useState, useMemo } from 'react';
-import { 
-  StyleSheet, 
-  View, 
-  Text, 
-  TouchableOpacity, 
-  ScrollView, 
-  TextInput,
-  Modal
+import {
+  StyleSheet,
+  View,
+  Text,
+  TouchableOpacity,
+  ScrollView,
+  Modal,
 } from 'react-native';
-import { 
-  ArrowLeft, 
-  CreditCard, 
-  Calendar, 
-  Tag, 
-  ShoppingBag, 
-  TrendingUp, 
-  Search,
+import {
+  ArrowLeft,
+  CreditCard,
   Check,
   X,
-  Building,
-  AlertCircle
+  AlertCircle,
+  ChevronDown,
+  List,
+  CalendarRange,
 } from 'lucide-react-native';
-import { Svg, Rect, Text as SvgText, Line, G } from 'react-native-svg';
+import { Svg, Rect, Text as SvgText, Line, G, Defs, LinearGradient, Stop, Polyline, Circle } from 'react-native-svg';
 import { useExpenses } from '../context/ExpenseContext';
-import { Account, Transaction } from '../types';
+import { useStyles, useTheme } from '../theme/ThemeContext';
+import { Theme } from '../theme/palette';
+import { Card, GradientButton, IconButton } from '../theme/components';
+import MonthPickerModal, { startOfMonth } from '../theme/MonthPickerModal';
+import {
+  CUSTOM_MAX_MONTHS,
+  TREND_PERIODS,
+  TREND_PERIOD_AVG_LABEL,
+  TREND_PERIOD_LABEL,
+  TREND_PERIOD_RANGE_HINT,
+  TrendPeriod,
+  buildBuckets,
+  buildMonthRange,
+  bucketIndex,
+  formatMonthRange,
+  monthSpan,
+  ymd,
+} from '../utils/trendPeriods';
+
+/** A fixed window (Day / Week / Month / Quarter) or a custom month-to-month range. */
+type PeriodChoice = TrendPeriod | 'custom';
 
 interface TrendViewScreenProps {
   initialParams?: {
     selectedAccountId?: string;
   } | null;
   onBack: () => void;
+  /** "View in Ledger": opens the Ledger on the selected period + accounts */
+  onNavigate?: (screen: string, params?: any) => void;
 }
 
-export default function TrendViewScreen({ initialParams, onBack }: TrendViewScreenProps) {
-  const { transactions, accounts, categories } = useExpenses();
+const CHART_HEIGHT = 224;
+const PIE_SIZE = 150;
+/** Width of the fixed amount axis on the left of the chart */
+const AXIS_W = 46;
+/** Narrowest a period's column may get; more periods than fit means the chart scrolls sideways */
+const MIN_SLOT = 46;
+
+/** Round a maximum up to a "nice" number (1, 2, 2.5, 5 × 10ⁿ) so the axis reads 0 / 25k / 50k / 75k / 100k. */
+function niceCeil(v: number): number {
+  if (v <= 0) return 100;
+  const pow = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / pow;
+  const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+  return step * pow;
+}
+
+export default function TrendViewScreen({ initialParams, onBack, onNavigate }: TrendViewScreenProps) {
+  const { transactions, accounts } = useExpenses();
+  const t = useTheme();
+  const styles = useStyles(makeStyles);
 
   // Filter States
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(() => {
@@ -42,26 +78,27 @@ export default function TrendViewScreen({ initialParams, onBack }: TrendViewScre
     }
     return []; // Empty means ALL accounts/cards
   });
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
-  const [merchantSearch, setMerchantSearch] = useState<string>('');
-  
-  // Date Preset State
-  const [datePreset, setDatePreset] = useState<'all' | 'last3m' | 'last6m' | 'custom'>('last6m');
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
+
+  // Period (Day / Week / Month / Quarter / Custom) and the tapped bar (null = the latest period)
+  const [period, setPeriod] = useState<PeriodChoice>('month');
+  const [pickedIndex, setPickedIndex] = useState<number | null>(null);
+
+  // Custom range: first and last month (defaults to the last 12 months)
+  const [customTo, setCustomTo] = useState<Date>(() => startOfMonth(new Date()));
+  const [customFrom, setCustomFrom] = useState<Date>(() => {
+    const n = startOfMonth(new Date());
+    return new Date(n.getFullYear(), n.getMonth() - 11, 1);
+  });
+  const [pickerTarget, setPickerTarget] = useState<'from' | 'to' | null>(null);
 
   // Active overlay selector modal
-  const [activeOverlay, setActiveOverlay] = useState<'accounts' | 'category' | 'date' | null>(null);
+  const [activeOverlay, setActiveOverlay] = useState<'accounts' | 'period' | null>(null);
 
-  // Toggle multiple accounts selection
+  // Measured chart width (falls back to a phone-sized default)
+  const [chartWidth, setChartWidth] = useState<number>(320);
+
   const handleToggleAccount = (id: string) => {
-    setSelectedAccountIds(prev => {
-      if (prev.includes(id)) {
-        return prev.filter(item => item !== id);
-      } else {
-        return [...prev, id];
-      }
-    });
+    setSelectedAccountIds(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
   };
 
   // Indian number formatting helper
@@ -72,746 +109,860 @@ export default function TrendViewScreen({ initialParams, onBack }: TrendViewScre
     });
   };
 
-  // Monthly Spending Trend Grouping Engine
-  const trendData = useMemo(() => {
-    // 1. Filter debit transactions based on active combined parameters
-    const spends = transactions.filter(tx => {
-      if (tx.type !== 'debit') return false;
+  // Compact label for chart bars (e.g. ₹21.4k)
+  const formatCompact = (amount: number) => {
+    if (amount >= 100000) return '₹' + (amount / 100000).toFixed(1) + 'L';
+    if (amount >= 1000) return '₹' + (amount / 1000).toFixed(1) + 'k';
+    return formatCurrency(amount, true);
+  };
 
-      // Account filter (multi-select)
-      if (selectedAccountIds.length > 0 && (!tx.accountId || !selectedAccountIds.includes(tx.accountId))) {
-        return false;
-      }
+  // Spending and income per period, for the chosen accounts
+  const buckets = useMemo(() => {
+    const list = period === 'custom' ? buildMonthRange(customFrom, customTo) : buildBuckets(period);
 
-      // Category filter
-      if (selectedCategory !== 'All' && tx.category !== selectedCategory) {
-        return false;
-      }
-
-      // Merchant text search filter
-      if (merchantSearch.trim() !== '') {
-        const text = merchantSearch.toLowerCase().trim();
-        const matchesMerchant = tx.merchant.toLowerCase().includes(text);
-        const matchesBody = tx.smsBody ? tx.smsBody.toLowerCase().includes(text) : false;
-        if (!matchesMerchant && !matchesBody) return false;
-      }
-
-      // Date Range Filters
-      const txDate = new Date(tx.date);
-      const now = new Date();
-
-      if (datePreset === 'last3m') {
-        const limit = new Date();
-        limit.setMonth(now.getMonth() - 3);
-        if (txDate < limit) return false;
-      } else if (datePreset === 'last6m') {
-        const limit = new Date();
-        limit.setMonth(now.getMonth() - 6);
-        if (txDate < limit) return false;
-      } else if (datePreset === 'custom') {
-        if (startDate) {
-          const s = new Date(startDate);
-          s.setHours(0, 0, 0, 0);
-          if (isNaN(s.getTime()) || txDate < s) return false;
-        }
-        if (endDate) {
-          const e = new Date(endDate);
-          e.setHours(23, 59, 59, 999);
-          if (isNaN(e.getTime()) || txDate > e) return false;
-        }
-      }
-
-      return true;
-    });
-
-    // 2. Generate list of month keys to present a continuous visual flow
-    const groups: Record<string, { label: string; total: number; key: string }> = {};
-    const now = new Date();
-    
-    let monthsToGenerate = 6;
-    if (datePreset === 'last3m') monthsToGenerate = 3;
-    else if (datePreset === 'last6m') monthsToGenerate = 6;
-    else if (datePreset === 'all') monthsToGenerate = 12; // Show last 12 months for general All Time
-
-    // Seed empty groups
-    if (datePreset !== 'custom') {
-      for (let i = monthsToGenerate - 1; i >= 0; i--) {
-        const d = new Date();
-        d.setMonth(now.getMonth() - i);
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        const label = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
-        groups[key] = { label, total: 0, key };
-      }
+    for (const tx of transactions) {
+      if (tx.excluded) continue;
+      if (selectedAccountIds.length > 0 && (!tx.accountId || !selectedAccountIds.includes(tx.accountId))) continue;
+      const i = bucketIndex(list, new Date(tx.date).getTime());
+      if (i < 0) continue;
+      if (tx.type === 'debit') list[i].spent += tx.amount;
+      else list[i].income += tx.amount;
     }
+    return list;
+  }, [transactions, period, customFrom, customTo, selectedAccountIds]);
 
-    // Populate actual spending data
-    spends.forEach(tx => {
-      const d = new Date(tx.date);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      const label = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+  const selectedIndex = pickedIndex !== null && pickedIndex < buckets.length ? pickedIndex : buckets.length - 1;
+  const selected = buckets[selectedIndex];
 
-      if (!groups[key]) {
-        groups[key] = { label, total: 0, key };
-      }
-      groups[key].total += tx.amount;
+  const totalSpent = buckets.reduce((s, b) => s + b.spent, 0);
+  const totalIncome = buckets.reduce((s, b) => s + b.income, 0);
+  const averageSpent = buckets.length ? totalSpent / buckets.length : 0;
+  const maxValue = Math.max(...buckets.map(b => Math.max(b.spent, b.income)), 100);
+  const hasData = totalSpent > 0 || totalIncome > 0;
+
+  const changePeriod = (p: TrendPeriod) => {
+    setPeriod(p);
+    setPickedIndex(null);
+    setActiveOverlay(null);
+  };
+
+  /** A month was chosen for the custom range. Keeps the range valid: start <= end, at most 36 months. */
+  const pickCustomMonth = (which: 'from' | 'to', picked: Date) => {
+    const month = startOfMonth(picked);
+    let from = which === 'from' ? month : customFrom;
+    let to = which === 'to' ? month : customTo;
+    if (from > to) {
+      // The month just picked wins; the other end follows it
+      if (which === 'from') to = from;
+      else from = to;
+    }
+    if (monthSpan(from, to) > CUSTOM_MAX_MONTHS) {
+      if (which === 'from') to = new Date(from.getFullYear(), from.getMonth() + CUSTOM_MAX_MONTHS - 1, 1);
+      else from = new Date(to.getFullYear(), to.getMonth() - (CUSTOM_MAX_MONTHS - 1), 1);
+      const now = startOfMonth(new Date());
+      if (to > now) to = now; // never into the future
+    }
+    setCustomFrom(from);
+    setCustomTo(to);
+    setPeriod('custom');
+    setPickedIndex(null);
+    setPickerTarget(null);
+  };
+
+  const periodLabel = period === 'custom' ? formatMonthRange(customFrom, customTo) : TREND_PERIOD_LABEL[period];
+
+  const accountChipLabel =
+    selectedAccountIds.length === 0
+      ? 'All accounts'
+      : selectedAccountIds.length === 1
+        ? accounts.find(a => a.id === selectedAccountIds[0])?.name || '1 account'
+        : `${selectedAccountIds.length} accounts`;
+
+  // Same period + accounts in the Ledger (its custom date range takes YYYY-MM-DD)
+  const openInLedger = () => {
+    onNavigate?.('Transactions', {
+      filters: {
+        period: 'custom',
+        month: startOfMonth(selected.start).toISOString(),
+        startDate: ymd(selected.start),
+        endDate: ymd(selected.end),
+        accountIds: selectedAccountIds,
+        category: 'All',
+        type: 'All',
+      },
     });
+  };
 
-    // Sort and return
-    return Object.values(groups).sort((a, b) => a.key.localeCompare(b.key));
-  }, [transactions, selectedAccountIds, selectedCategory, merchantSearch, datePreset, startDate, endDate]);
+  // ── chart geometry ──
+  // Left: a fixed amount axis. Right: the plot, which scrolls sideways when there are many periods.
+  const padTop = 34; // room for two stacked value labels above the tallest bar
+  const padBottom = 28;
+  const plotH = CHART_HEIGHT - padTop - padBottom;
+  const availW = Math.max(chartWidth - AXIS_W, 120);
+  const plotW = Math.max(availW, buckets.length * MIN_SLOT);
+  const scrollable = plotW > availW + 1;
+  const slot = plotW / buckets.length;
+  const barW = Math.min(34, Math.max(10, slot * 0.55));
+  const niceMax = niceCeil(maxValue);
+  const yOf = (v: number) => padTop + plotH - (v / niceMax) * plotH;
+  const linePoints = buckets.map((b, i) => ({ x: i * slot + slot / 2, y: yOf(b.income) }));
+  const scrollRef = React.useRef<ScrollView>(null);
 
-  // Aggregate stats
-  const totalTrendSpends = useMemo(() => {
-    return trendData.reduce((sum, item) => sum + item.total, 0);
-  }, [trendData]);
+  // ── pie geometry ──
+  const pieR = 52;
+  const pieC = 2 * Math.PI * pieR;
+  const pieTotal = selected.spent + selected.income;
+  const incomeLen = pieTotal > 0 ? (pieC * selected.income) / pieTotal : 0;
+  const spentLen = pieTotal > 0 ? (pieC * selected.spent) / pieTotal : 0;
+  const saved = selected.income - selected.spent;
+  const pct = (v: number) => (pieTotal > 0 ? Math.round((v / pieTotal) * 100) : 0);
 
-  const maxMonthSpend = useMemo(() => {
-    return Math.max(...trendData.map(d => d.total), 100);
-  }, [trendData]);
-
-  // Helper to render columns inside Svg
-  const chartHeight = 160;
-  const chartWidth = 320;
+  const renderSheetHeader = (title: string) => (
+    <View>
+      <View style={styles.sheetHandle} />
+      <View style={styles.modalHeader}>
+        <Text style={styles.modalTitle}>{title}</Text>
+        <TouchableOpacity style={styles.modalCloseBtn} onPress={() => setActiveOverlay(null)}>
+          <X size={18} color={t.colors.text} />
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
 
   return (
     <View style={styles.container}>
-      {/* Header Area */}
-      <View style={styles.header}>
-        <TouchableOpacity style={styles.backBtn} onPress={onBack}>
-          <ArrowLeft size={20} color="#1f2328" />
-        </TouchableOpacity>
-        <View style={styles.headerTitleBox}>
-          <Text style={styles.headerTitle}>Spending Trends</Text>
-          <Text style={styles.headerSubtitle}>Month-on-Month spending analysis</Text>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        {/* Header: back · title · period menu */}
+        <View style={styles.header}>
+          <IconButton onPress={onBack}>
+            <ArrowLeft size={18} color={t.colors.text} />
+          </IconButton>
+          <Text style={styles.headerTitle}>Spending trend</Text>
+          <TouchableOpacity
+            activeOpacity={0.8}
+            style={styles.periodBtn}
+            onPress={() => setActiveOverlay('period')}
+            accessibilityRole="button"
+            accessibilityLabel={`Period: ${periodLabel}`}
+          >
+            <Text style={styles.periodBtnText} numberOfLines={1}>{periodLabel}</Text>
+            <ChevronDown size={15} color={t.colors.accent} />
+          </TouchableOpacity>
         </View>
-        <TrendingUp size={22} color="#3b82d4" />
-      </View>
 
-      {/* Mini Active Filter Summary Bar */}
-      <View style={styles.filterSummaryArea}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.summaryScroll}>
-          {/* Account Filter Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, selectedAccountIds.length > 0 && styles.filterBadgeActive]}
-            onPress={() => setActiveOverlay('accounts')}
+        {/* CHART CARD: spending bars + income line */}
+        <Card style={styles.chartCard}>
+          <View style={styles.chartTop}>
+            <View style={styles.flex1}>
+              <Text style={styles.chartCardTitle}>{period === 'custom' ? 'Average / month' : TREND_PERIOD_AVG_LABEL[period]}</Text>
+              <Text style={styles.chartCardTotal}>{formatCurrency(averageSpent, true)}</Text>
+              <Text style={styles.chartCardSubtitle}>
+                Total {formatCurrency(totalSpent, true)} · Income {formatCurrency(totalIncome, true)}
+              </Text>
+            </View>
+            <View style={styles.legend}>
+              <View style={styles.legendItem}>
+                <View style={[styles.legendSwatch, { backgroundColor: t.colors.accent }]} />
+                <Text style={styles.legendText}>Spent</Text>
+              </View>
+              <View style={styles.legendItem}>
+                <View style={[styles.legendLine, { backgroundColor: t.colors.credit }]} />
+                <Text style={styles.legendText}>Income</Text>
+              </View>
+            </View>
+          </View>
+
+          <View
+            style={styles.svgWrapper}
+            onLayout={e => {
+              const w = Math.floor(e.nativeEvent.layout.width);
+              if (w > 0 && w !== chartWidth) setChartWidth(w);
+            }}
           >
-            <CreditCard size={13} color={selectedAccountIds.length > 0 ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeText, selectedAccountIds.length > 0 && styles.filterBadgeTextActive]}>
-              {selectedAccountIds.length === 0 
-                ? 'All Accounts' 
-                : selectedAccountIds.length === 1 
-                  ? accounts.find(a => a.id === selectedAccountIds[0])?.name || '1 Account'
-                  : `${selectedAccountIds.length} Accounts`}
-            </Text>
-          </TouchableOpacity>
-
-          {/* Date Range Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, datePreset !== 'all' && styles.filterBadgeActive]}
-            onPress={() => setActiveOverlay('date')}
-          >
-            <Calendar size={13} color={datePreset !== 'all' ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeText, datePreset !== 'all' && styles.filterBadgeTextActive]}>
-              {datePreset === 'all' 
-                ? 'All Time' 
-                : datePreset === 'last3m' 
-                  ? 'Last 3M' 
-                  : datePreset === 'last6m' 
-                    ? 'Last 6M' 
-                    : 'Custom Range'}
-            </Text>
-          </TouchableOpacity>
-
-          {/* Category Badge */}
-          <TouchableOpacity 
-            style={[styles.filterBadge, selectedCategory !== 'All' && styles.filterBadgeActive]}
-            onPress={() => setActiveOverlay('category')}
-          >
-            <Tag size={13} color={selectedCategory !== 'All' ? '#3b82d4' : '#57606a'} />
-            <Text style={[styles.filterBadgeText, selectedCategory !== 'All' && styles.filterBadgeTextActive]}>
-              {selectedCategory === 'All' ? 'All Categories' : selectedCategory}
-            </Text>
-          </TouchableOpacity>
-        </ScrollView>
-      </View>
-
-      {/* Dynamic Merchant Text Search Input */}
-      <View style={styles.searchBarBox}>
-        <View style={styles.searchInputWrapper}>
-          <Search size={16} color="#8E8E93" style={styles.searchIcon} />
-          <TextInput
-            placeholder="Filter by specific merchant (e.g., Swiggy, Uber)..."
-            placeholderTextColor="#8E8E93"
-            value={merchantSearch}
-            onChangeText={setMerchantSearch}
-            style={styles.merchantInput}
-          />
-          {merchantSearch.length > 0 && (
-            <TouchableOpacity onPress={() => setMerchantSearch('')} style={styles.clearSearchBtn}>
-              <X size={14} color="#8E8E93" />
-            </TouchableOpacity>
-          )}
-        </View>
-      </View>
-
-      {/* Visual Chart Content */}
-      <ScrollView style={styles.mainScroll} contentContainerStyle={{ paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
-        
-        {/* Trend Summary Card */}
-        <View style={styles.chartCard}>
-          <Text style={styles.chartCardTitle}>Monthly Spending Curve</Text>
-          <Text style={styles.chartCardTotal}>{formatCurrency(totalTrendSpends)}</Text>
-          <Text style={styles.chartCardSubtitle}>Total spends for selected filters</Text>
-
-          {/* SVG Multi-Column Visualizer */}
-          <View style={styles.svgWrapper}>
-            {trendData.length === 0 ? (
+            {!hasData ? (
               <View style={styles.chartEmpty}>
-                <AlertCircle size={32} color="#9CA3AF" />
-                <Text style={styles.chartEmptyText}>No spend data matching filters</Text>
+                <AlertCircle size={30} color={t.colors.textFaint} />
+                <Text style={styles.chartEmptyText}>No data matching filters</Text>
               </View>
             ) : (
-              <Svg width={chartWidth} height={chartHeight}>
-                <G>
-                  {/* Draw Horizontal Grid Lines */}
+              <View style={styles.chartRow}>
+                {/* Fixed amount axis: stays put while the plot scrolls */}
+                <Svg width={AXIS_W} height={CHART_HEIGHT}>
                   {[0, 0.25, 0.5, 0.75, 1].map((ratio, index) => {
-                    const y = 20 + ratio * (chartHeight - 50);
+                    const y = padTop + plotH - ratio * plotH;
                     return (
-                      <Line 
-                        key={index}
-                        x1={10} 
-                        y1={y} 
-                        x2={chartWidth - 10} 
-                        y2={y} 
-                        stroke="#E5E7EB" 
-                        strokeWidth={1} 
-                        strokeDasharray="4 4"
-                      />
+                      <SvgText key={index} x={AXIS_W - 6} y={y + 3.5} fontSize={9.5} fontWeight="600" fill={t.colors.textMuted} textAnchor="end">
+                        {ratio === 0 ? '₹0' : formatCompact(niceMax * ratio)}
+                      </SvgText>
                     );
                   })}
+                  <Line x1={AXIS_W - 1} y1={padTop} x2={AXIS_W - 1} y2={padTop + plotH} stroke={t.colors.border} strokeWidth={1} />
+                </Svg>
 
-                  {/* Plot Columns */}
-                  {trendData.map((item, i) => {
-                    const columnWidth = Math.max(12, (chartWidth - 40) / trendData.length - 12);
-                    const gap = (chartWidth - 40) / trendData.length;
-                    const x = 20 + i * gap + (gap - columnWidth) / 2;
+                <ScrollView
+                  ref={scrollRef}
+                  horizontal
+                  scrollEnabled={scrollable}
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.flex1}
+                  // Open on the newest periods (right end), like a stock chart
+                  onContentSizeChange={() => scrollable && scrollRef.current?.scrollToEnd({ animated: false })}
+                >
+                  <Svg width={plotW} height={CHART_HEIGHT}>
+                    <Defs>
+                      <LinearGradient id="trendBarGradient" x1="0" y1="0" x2="0" y2="1">
+                        {t.gradients.hero.map((c, i) => (
+                          <Stop key={i} offset={i / (t.gradients.hero.length - 1)} stopColor={c} />
+                        ))}
+                      </LinearGradient>
+                    </Defs>
 
-                    const barHeight = (item.total / maxMonthSpend) * (chartHeight - 60);
-                    const y = chartHeight - 30 - barHeight;
+                    {/* Grid lines line up with the axis labels */}
+                    {[0, 0.25, 0.5, 0.75, 1].map((ratio, index) => {
+                      const y = padTop + plotH - ratio * plotH;
+                      return <Line key={index} x1={0} y1={y} x2={plotW} y2={y} stroke={t.colors.border} strokeWidth={1} />;
+                    })}
 
-                    return (
-                      <G key={item.key}>
-                        {/* Column Bar */}
-                        <Rect
-                          x={x}
-                          y={y}
-                          width={columnWidth}
-                          height={Math.max(barHeight, 2)} // Min height 2px to show tiny values
-                          fill="#3b82d4"
-                          rx={4}
-                        />
-                        {/* Spending label above bar (only if there is any spend) */}
-                        {item.total > 0 && (
-                          <SvgText
-                            x={x + columnWidth / 2}
-                            y={Math.max(y - 6, 12)}
-                            fontSize={8.5}
-                            fontWeight="bold"
-                            fill="#1F2328"
-                            textAnchor="middle"
-                          >
-                            {formatCurrency(item.total, true)}
-                          </SvgText>
-                        )}
-                        {/* Month Label */}
+                    {/* Spending bars */}
+                    {buckets.map((b, i) => {
+                      const x = i * slot + (slot - barW) / 2;
+                      const y = yOf(b.spent);
+                      const h = Math.max(padTop + plotH - y, b.spent > 0 ? 2 : 0);
+                      const on = i === selectedIndex;
+                      return (
+                        <Rect key={b.key} x={x} y={padTop + plotH - h} width={barW} height={h} rx={Math.min(8, barW / 2)} fill={on ? 'url(#trendBarGradient)' : t.colors.accentSoft} />
+                      );
+                    })}
+
+                    {/* Income line */}
+                    <Polyline
+                      points={linePoints.map(p => `${p.x},${p.y}`).join(' ')}
+                      fill="none"
+                      stroke={t.colors.credit}
+                      strokeWidth={2.4}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                    {linePoints.map((p, i) => (
+                      <Circle key={i} cx={p.x} cy={p.y} r={i === selectedIndex ? 5 : 3.2} fill={t.colors.credit} stroke={t.colors.surface} strokeWidth={1.8} />
+                    ))}
+
+                    {/* Amounts above every period: spent (purple) over income (green). Zero is left blank. */}
+                    {buckets.map((b, i) => {
+                      const cx = i * slot + slot / 2;
+                      const on = i === selectedIndex;
+                      const top = Math.min(yOf(b.spent), yOf(b.income));
+                      const lines: { text: string; color: string }[] = [];
+                      if (b.income > 0) lines.push({ text: formatCompact(b.income), color: t.colors.credit });
+                      if (b.spent > 0) lines.push({ text: formatCompact(b.spent), color: t.colors.accent });
+                      return lines.map((ln, k) => (
                         <SvgText
-                          x={x + columnWidth / 2}
-                          y={chartHeight - 12}
-                          fontSize={9}
-                          fontWeight="600"
-                          fill="#57606a"
+                          key={`v-${b.key}-${k}`}
+                          x={cx}
+                          y={Math.max(top - 6 - (lines.length - 1 - k) * 11, 9 + k * 11)}
+                          fontSize={on ? 10 : 9}
+                          fontWeight={on ? 'bold' : '600'}
+                          fill={ln.color}
                           textAnchor="middle"
                         >
-                          {item.label}
+                          {ln.text}
                         </SvgText>
-                      </G>
-                    );
-                  })}
-                </G>
-              </Svg>
+                      ));
+                    })}
+
+                    {/* Period names along the bottom */}
+                    {buckets.map((b, i) => (
+                      <SvgText
+                        key={`l-${b.key}`}
+                        x={i * slot + slot / 2}
+                        y={CHART_HEIGHT - 9}
+                        fontSize={10}
+                        fontWeight={i === selectedIndex ? 'bold' : '600'}
+                        fill={i === selectedIndex ? t.colors.text : t.colors.textMuted}
+                        textAnchor="middle"
+                      >
+                        {b.label}
+                      </SvgText>
+                    ))}
+
+                    {/* Tap targets: one full-height column per period */}
+                    {buckets.map((b, i) => (
+                      <Rect
+                        key={`t-${b.key}`}
+                        x={i * slot}
+                        y={0}
+                        width={slot}
+                        height={CHART_HEIGHT}
+                        fill="transparent"
+                        onPress={() => setPickedIndex(i)}
+                      />
+                    ))}
+                  </Svg>
+                </ScrollView>
+              </View>
             )}
           </View>
-        </View>
-
-        {/* Detailed Breakdown Log */}
-        <View style={styles.breakdownCard}>
-          <Text style={styles.breakdownTitle}>Monthly Logs</Text>
-          {trendData.length === 0 ? (
-            <Text style={styles.emptyLogText}>No records found</Text>
-          ) : (
-            trendData.map(item => (
-              <View key={item.key} style={styles.breakdownRow}>
-                <View style={styles.breakdownRowLeft}>
-                  <Calendar size={15} color="#57606a" style={{ marginRight: 8 }} />
-                  <Text style={styles.breakdownMonthName}>{item.label}</Text>
-                </View>
-                <Text style={styles.breakdownRowAmount}>{formatCurrency(item.total)}</Text>
-              </View>
-            ))
+          {hasData && (
+            <Text style={styles.chartHint}>
+              {scrollable ? 'Swipe the chart sideways for earlier periods · tap a bar to see it below' : 'Tap a bar to see that period below'}
+            </Text>
           )}
-        </View>
+        </Card>
+
+        {/* DETAIL CARD: selected period + account filter */}
+        <Card style={styles.detailCard}>
+          <View style={styles.flex1}>
+            <Text style={styles.detailKicker}>Selected period</Text>
+            <Text style={styles.detailTitle} numberOfLines={1}>{selected.title}</Text>
+          </View>
+          <TouchableOpacity activeOpacity={0.8} style={styles.acctBtn} onPress={() => setActiveOverlay('accounts')}>
+            <CreditCard size={14} color={t.colors.textMuted} />
+            <Text style={styles.acctBtnText} numberOfLines={1}>{accountChipLabel}</Text>
+            <ChevronDown size={14} color={t.colors.textMuted} />
+          </TouchableOpacity>
+        </Card>
+
+        {/* PIE CARD: income vs spent for the selected period */}
+        <Card style={styles.pieCard}>
+          <Text style={styles.chartCardTitle}>Income vs Spent</Text>
+          <View style={styles.pieRow}>
+            <Svg width={PIE_SIZE} height={PIE_SIZE}>
+              <G rotation={-90} origin={`${PIE_SIZE / 2}, ${PIE_SIZE / 2}`}>
+                {pieTotal === 0 ? (
+                  <Circle cx={PIE_SIZE / 2} cy={PIE_SIZE / 2} r={pieR} fill="none" stroke={t.colors.border} strokeWidth={24} />
+                ) : (
+                  <>
+                    <Circle cx={PIE_SIZE / 2} cy={PIE_SIZE / 2} r={pieR} fill="none" stroke={t.colors.credit} strokeWidth={24} strokeDasharray={`${incomeLen} ${pieC - incomeLen}`} />
+                    <Circle cx={PIE_SIZE / 2} cy={PIE_SIZE / 2} r={pieR} fill="none" stroke={t.colors.debit} strokeWidth={24} strokeDasharray={`${spentLen} ${pieC - spentLen}`} strokeDashoffset={-incomeLen} />
+                  </>
+                )}
+              </G>
+              <SvgText x={PIE_SIZE / 2} y={PIE_SIZE / 2 - 2} fontSize={10} fontWeight="600" fill={t.colors.textMuted} textAnchor="middle">
+                {saved >= 0 ? 'Saved' : 'Over'}
+              </SvgText>
+              <SvgText x={PIE_SIZE / 2} y={PIE_SIZE / 2 + 14} fontSize={13} fontWeight="bold" fill={pieTotal === 0 ? t.colors.textMuted : saved >= 0 ? t.colors.credit : t.colors.debit} textAnchor="middle">
+                {pieTotal === 0 ? '–' : formatCompact(Math.abs(saved))}
+              </SvgText>
+            </Svg>
+            <View style={styles.pieLegend}>
+              <View>
+                <View style={styles.pieLegendHead}>
+                  <View style={[styles.pieDot, { backgroundColor: t.colors.credit }]} />
+                  <Text style={styles.pieLegendName}>Income</Text>
+                  <Text style={styles.pieLegendPct}>{pct(selected.income)}%</Text>
+                </View>
+                <Text style={styles.pieLegendAmt}>{formatCurrency(selected.income, true)}</Text>
+              </View>
+              <View>
+                <View style={styles.pieLegendHead}>
+                  <View style={[styles.pieDot, { backgroundColor: t.colors.debit }]} />
+                  <Text style={styles.pieLegendName}>Spent</Text>
+                  <Text style={styles.pieLegendPct}>{pct(selected.spent)}%</Text>
+                </View>
+                <Text style={styles.pieLegendAmt}>{formatCurrency(selected.spent, true)}</Text>
+              </View>
+            </View>
+          </View>
+        </Card>
+
+        {/* Open the same period + accounts in the Ledger */}
+        <GradientButton
+          title={`View ${selected.title} in Ledger`}
+          icon={<List size={17} color="#FFFFFF" />}
+          onPress={openInLedger}
+          style={styles.ledgerBtn}
+        />
       </ScrollView>
+
+      {/* PERIOD MENU */}
+      <Modal visible={activeOverlay === 'period'} transparent animationType="fade" onRequestClose={() => setActiveOverlay(null)}>
+        <View style={styles.modalBg}>
+          <View style={styles.modalContent}>
+            {renderSheetHeader('Show trend by')}
+            {TREND_PERIODS.map(p => (
+              <TouchableOpacity key={p} style={styles.selectorRowItem} onPress={() => changePeriod(p)}>
+                <View>
+                  <Text style={[styles.selectorRowName, period === p && styles.selectorRowNameActive]}>{TREND_PERIOD_LABEL[p]}</Text>
+                  <Text style={styles.periodHint}>{TREND_PERIOD_RANGE_HINT[p]}</Text>
+                </View>
+                {period === p && <Check size={18} color={t.colors.accent} />}
+              </TouchableOpacity>
+            ))}
+
+            <View style={[styles.selectorRowItem, styles.customRow]}>
+              <View style={styles.flex1}>
+                <Text style={[styles.selectorRowName, period === 'custom' && styles.selectorRowNameActive]}>Custom range</Text>
+                <Text style={styles.periodHint}>Pick the first and last month (up to {CUSTOM_MAX_MONTHS} months)</Text>
+              </View>
+              {period === 'custom' && <Check size={18} color={t.colors.accent} />}
+            </View>
+            <View style={styles.customPickers}>
+              <TouchableOpacity activeOpacity={0.8} style={styles.monthBtn} onPress={() => setPickerTarget('from')}>
+                <Text style={styles.monthBtnKicker}>From</Text>
+                <View style={styles.monthBtnRow}>
+                  <CalendarRange size={15} color={t.colors.accent} />
+                  <Text style={styles.monthBtnText}>{formatMonthRange(customFrom, customFrom).split(' – ')[0]}</Text>
+                </View>
+              </TouchableOpacity>
+              <TouchableOpacity activeOpacity={0.8} style={styles.monthBtn} onPress={() => setPickerTarget('to')}>
+                <Text style={styles.monthBtnKicker}>To</Text>
+                <View style={styles.monthBtnRow}>
+                  <CalendarRange size={15} color={t.colors.accent} />
+                  <Text style={styles.monthBtnText}>{formatMonthRange(customTo, customTo).split(' – ')[0]}</Text>
+                </View>
+              </TouchableOpacity>
+            </View>
+            <GradientButton
+              title={period === 'custom' ? 'Update range' : 'Use this range'}
+              onPress={() => {
+                setPeriod('custom');
+                setPickedIndex(null);
+                setActiveOverlay(null);
+              }}
+              style={styles.modalApplyBtn}
+            />
+          </View>
+        </View>
+      </Modal>
+
+      {/* Month pickers for the custom range */}
+      <MonthPickerModal
+        visible={pickerTarget === 'from'}
+        value={customFrom}
+        title="First month"
+        onSelect={m => pickCustomMonth('from', m)}
+        onClose={() => setPickerTarget(null)}
+      />
+      <MonthPickerModal
+        visible={pickerTarget === 'to'}
+        value={customTo}
+        title="Last month"
+        onSelect={m => pickCustomMonth('to', m)}
+        onClose={() => setPickerTarget(null)}
+      />
 
       {/* MULTI-SELECT ACCOUNTS FILTER MODAL */}
       <Modal visible={activeOverlay === 'accounts'} transparent animationType="fade">
         <View style={styles.modalBg}>
           <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Accounts</Text>
-              <TouchableOpacity onPress={() => setActiveOverlay(null)}>
-                <X size={20} color="#1f2328" />
-              </TouchableOpacity>
-            </View>
-            
-            <TouchableOpacity 
+            {renderSheetHeader('Select Accounts')}
+
+            <TouchableOpacity
               style={styles.allSelectOption}
               onPress={() => setSelectedAccountIds([])}
             >
               <Text style={styles.allSelectLabel}>All Accounts Combined</Text>
-              {selectedAccountIds.length === 0 && <Check size={18} color="#3b82d4" />}
+              {selectedAccountIds.length === 0 && <Check size={18} color={t.colors.accent} />}
             </TouchableOpacity>
 
             <ScrollView style={styles.selectorList}>
               {accounts.map(acct => {
                 const isChecked = selectedAccountIds.includes(acct.id);
                 return (
-                  <TouchableOpacity 
-                    key={acct.id} 
+                  <TouchableOpacity
+                    key={acct.id}
                     style={styles.selectorRowItem}
                     onPress={() => handleToggleAccount(acct.id)}
                   >
                     <View style={styles.selectorRowLeft}>
                       <View style={[styles.selectorColorDot, { backgroundColor: acct.color }]} />
-                      <Text style={styles.selectorRowName}>{acct.name} (*{acct.number})</Text>
+                      <Text style={[styles.selectorRowName, isChecked && styles.selectorRowNameActive]}>
+                        {acct.name} (*{acct.number})
+                      </Text>
                     </View>
-                    {isChecked && <Check size={18} color="#3b82d4" />}
+                    {isChecked && <Check size={18} color={t.colors.accent} />}
                   </TouchableOpacity>
                 );
               })}
             </ScrollView>
 
-            <TouchableOpacity style={styles.modalApplyBtn} onPress={() => setActiveOverlay(null)}>
-              <Text style={styles.modalApplyBtnText}>Apply Filter</Text>
-            </TouchableOpacity>
+            <GradientButton title="Apply Filter" onPress={() => setActiveOverlay(null)} style={styles.modalApplyBtn} />
           </View>
         </View>
       </Modal>
-
-      {/* SINGLE-SELECT CATEGORY FILTER MODAL */}
-      <Modal visible={activeOverlay === 'category'} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Category</Text>
-              <TouchableOpacity onPress={() => setActiveOverlay(null)}>
-                <X size={20} color="#1f2328" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={styles.selectorList}>
-              <TouchableOpacity 
-                style={styles.selectorRowItem}
-                onPress={() => {
-                  setSelectedCategory('All');
-                  setActiveOverlay(null);
-                }}
-              >
-                <Text style={[styles.selectorRowName, selectedCategory === 'All' && { color: '#3b82d4', fontWeight: '700' }]}>
-                  All Categories
-                </Text>
-                {selectedCategory === 'All' && <Check size={18} color="#3b82d4" />}
-              </TouchableOpacity>
-
-              {categories.filter(c => c !== 'Income').map(cat => (
-                <TouchableOpacity 
-                  key={cat} 
-                  style={styles.selectorRowItem}
-                  onPress={() => {
-                    setSelectedCategory(cat);
-                    setActiveOverlay(null);
-                  }}
-                >
-                  <Text style={[styles.selectorRowName, selectedCategory === cat && { color: '#3b82d4', fontWeight: '700' }]}>
-                    {cat}
-                  </Text>
-                  {selectedCategory === cat && <Check size={18} color="#3b82d4" />}
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* DATE FILTER MODAL */}
-      <Modal visible={activeOverlay === 'date'} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Timeframe</Text>
-              <TouchableOpacity onPress={() => setActiveOverlay(null)}>
-                <X size={20} color="#1f2328" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={styles.selectorList}>
-              {(['all', 'last3m', 'last6m', 'custom'] as const).map(preset => (
-                <TouchableOpacity 
-                  key={preset} 
-                  style={styles.selectorRowItem}
-                  onPress={() => setDatePreset(preset)}
-                >
-                  <Text style={[
-                    styles.selectorRowName, 
-                    datePreset === preset && { color: '#3b82d4', fontWeight: '700' }
-                  ]}>
-                    {preset === 'all' 
-                      ? 'All Time' 
-                      : preset === 'last3m' 
-                        ? 'Last 3 Months' 
-                        : preset === 'last6m' 
-                          ? 'Last 6 Months' 
-                          : 'Custom Date Range'}
-                  </Text>
-                  {datePreset === preset && <Check size={18} color="#3b82d4" />}
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-
-            {datePreset === 'custom' && (
-              <View style={styles.customDateBox}>
-                <Text style={styles.customDateLabel}>Start Date (YYYY-MM-DD)</Text>
-                <TextInput
-                  placeholder="e.g. 2026-06-01"
-                  placeholderTextColor="#9CA3AF"
-                  value={startDate}
-                  onChangeText={setStartDate}
-                  style={styles.customDateInput}
-                  keyboardType="numeric"
-                />
-                
-                <Text style={styles.customDateLabel}>End Date (YYYY-MM-DD)</Text>
-                <TextInput
-                  placeholder="e.g. 2026-11-30"
-                  placeholderTextColor="#9CA3AF"
-                  value={endDate}
-                  onChangeText={setEndDate}
-                  style={styles.customDateInput}
-                  keyboardType="numeric"
-                />
-              </View>
-            )}
-
-            <TouchableOpacity style={styles.modalApplyBtn} onPress={() => setActiveOverlay(null)}>
-              <Text style={styles.modalApplyBtnText}>Apply Timeframe</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-
     </View>
   );
 }
 
-const styles = StyleSheet.create({
+const makeStyles = (t: Theme) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#F7F8FA',
+    backgroundColor: t.colors.bg,
   },
+  scrollContent: {
+    paddingHorizontal: 18,
+    paddingTop: 12,
+    paddingBottom: 24,
+  },
+  // Header
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  backBtn: {
-    padding: 6,
-    borderRadius: 8,
-    backgroundColor: '#F3F4F6',
-    marginRight: 12,
-  },
-  headerTitleBox: {
-    flex: 1,
+    justifyContent: 'space-between',
   },
   headerTitle: {
-    fontSize: 16,
+    flex: 1,
+    textAlign: 'center',
+    fontSize: 15,
     fontWeight: '700',
-    color: '#1F2328',
+    color: t.colors.text,
   },
-  headerSubtitle: {
-    fontSize: 11,
-    color: '#57606a',
-    marginTop: 2,
-    fontWeight: '500',
-  },
-  filterSummaryArea: {
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  summaryScroll: {
-    paddingHorizontal: 16,
-    columnGap: 8,
-  },
-  filterBadge: {
+  periodBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#F3F4F6',
+    columnGap: 5,
+    height: 38,
+    paddingHorizontal: 12,
+    borderRadius: 19,
+    backgroundColor: t.colors.accentSoft,
+  },
+  periodBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: t.colors.accent,
+  },
+  customRow: {
+    borderBottomWidth: 0,
+    paddingBottom: 4,
+  },
+  customPickers: {
+    flexDirection: 'row',
+    columnGap: 10,
+    marginTop: 6,
+  },
+  monthBtn: {
+    flex: 1,
+    backgroundColor: t.colors.surface2,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    borderColor: t.colors.border,
+    borderRadius: t.radius.md,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  monthBtnKicker: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: t.colors.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  monthBtnRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
     columnGap: 6,
+    marginTop: 4,
   },
-  filterBadgeActive: {
-    borderColor: '#3b82d4',
-    backgroundColor: '#3b82d410',
+  monthBtnText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: t.colors.text,
   },
-  filterBadgeText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#57606a',
+  periodHint: {
+    fontSize: 12,
+    color: t.colors.textMuted,
+    marginTop: 2,
   },
-  filterBadgeTextActive: {
-    color: '#3b82d4',
+  // Chips
+  chipScroll: {
+    marginTop: 16,
+    marginHorizontal: -18,
+  },
+  chipScrollContent: {
+    paddingHorizontal: 18,
   },
   // Merchant search bar
-  searchBarBox: {
-    padding: 12,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-  },
   searchInputWrapper: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#F3F4F6',
+    backgroundColor: t.colors.surface,
     borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    height: 36,
-  },
-  searchIcon: {
-    marginRight: 6,
+    borderColor: t.colors.border,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    height: 48,
+    marginTop: 12,
   },
   merchantInput: {
     flex: 1,
-    fontSize: 12,
-    color: '#1F2328',
+    fontSize: 14,
+    color: t.colors.text,
     padding: 0,
+    marginLeft: 10,
     fontWeight: '500',
   },
   clearSearchBtn: {
     padding: 4,
   },
-  mainScroll: {
-    flex: 1,
-    padding: 16,
-  },
+  // Chart card
   chartCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    padding: 16,
-    alignItems: 'center',
-    marginBottom: 16,
+    marginTop: 14,
   },
   chartCardTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#57606a',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: t.colors.textMuted,
   },
   chartCardTotal: {
-    fontSize: 24,
-    fontWeight: '800',
-    color: '#1F2328',
-    marginTop: 8,
+    fontSize: 30,
+    fontWeight: '700',
+    letterSpacing: -0.8,
+    color: t.colors.text,
+    marginTop: 2,
   },
   chartCardSubtitle: {
-    fontSize: 11,
-    color: '#8E8E93',
+    fontSize: 12,
+    color: t.colors.textMuted,
     marginTop: 2,
     fontWeight: '500',
   },
+  chartRow: {
+    flexDirection: 'row',
+    width: '100%',
+  },
   svgWrapper: {
-    marginTop: 20,
+    marginTop: 16,
     width: '100%',
     alignItems: 'center',
     justifyContent: 'center',
   },
   chartEmpty: {
-    height: 100,
+    height: 120,
     justifyContent: 'center',
     alignItems: 'center',
   },
   chartEmptyText: {
-    fontSize: 12,
-    color: '#57606a',
+    fontSize: 12.5,
+    color: t.colors.textMuted,
     marginTop: 8,
     fontWeight: '500',
   },
-  breakdownCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    padding: 16,
+  flex1: {
+    flex: 1,
   },
-  breakdownTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#1F2328',
-    marginBottom: 12,
+  chartTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
   },
-  emptyLogText: {
-    fontSize: 12,
-    color: '#8E8E93',
+  legend: {
+    rowGap: 6,
+    paddingLeft: 8,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+  },
+  legendSwatch: {
+    width: 11,
+    height: 11,
+    borderRadius: 3,
+  },
+  legendLine: {
+    width: 14,
+    height: 3,
+    borderRadius: 2,
+  },
+  legendText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: t.colors.textMuted,
+  },
+  chartHint: {
+    fontSize: 11,
+    color: t.colors.textFaint,
     textAlign: 'center',
-    paddingVertical: 12,
-    fontStyle: 'italic',
+    marginTop: 4,
   },
-  breakdownRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F3F4F6',
-  },
-  breakdownRowLeft: {
+  // Detail card
+  detailCard: {
+    marginTop: 12,
     flexDirection: 'row',
     alignItems: 'center',
+    columnGap: 10,
   },
-  breakdownMonthName: {
+  detailKicker: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: t.colors.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  detailTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+    color: t.colors.text,
+    marginTop: 2,
+  },
+  acctBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+    maxWidth: 190,
+    height: 38,
+    paddingHorizontal: 12,
+    borderRadius: 19,
+    backgroundColor: t.colors.surface2,
+    borderWidth: 1,
+    borderColor: t.colors.border,
+  },
+  acctBtnText: {
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: '600',
-    color: '#1F2328',
+    color: t.colors.text,
   },
-  breakdownRowAmount: {
+  // Pie card
+  pieCard: {
+    marginTop: 12,
+  },
+  pieRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 18,
+    marginTop: 8,
+  },
+  pieLegend: {
+    flex: 1,
+    rowGap: 16,
+  },
+  pieLegendHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 7,
+  },
+  pieDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  pieLegendName: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#EF4444',
+    color: t.colors.text,
   },
-  // Modal layout
+  pieLegendPct: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: t.colors.textMuted,
+  },
+  pieLegendAmt: {
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+    color: t.colors.text,
+    marginTop: 2,
+  },
+  ledgerBtn: {
+    marginTop: 16,
+  },
+  // Bottom sheet modals
   modalBg: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: '#00000040',
+    backgroundColor: t.colors.overlay,
   },
   modalContent: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-    padding: 18,
+    backgroundColor: t.colors.surface,
+    borderTopLeftRadius: t.radius.xxl,
+    borderTopRightRadius: t.radius.xxl,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 24,
     maxHeight: '80%',
+  },
+  sheetHandle: {
+    alignSelf: 'center',
+    width: 40,
+    height: 5,
+    borderRadius: 99,
+    backgroundColor: t.colors.border,
+    marginBottom: 12,
   },
   modalHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 16,
-    borderBottomWidth: 1,
-    borderColor: '#E5E7EB',
-    paddingBottom: 10,
+    marginBottom: 8,
   },
   modalTitle: {
-    fontSize: 15,
+    fontSize: 17,
     fontWeight: '700',
-    color: '#1F2328',
+    color: t.colors.text,
+  },
+  modalCloseBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 12,
+    backgroundColor: t.colors.surface2,
+    borderWidth: 1,
+    borderColor: t.colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   allSelectOption: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1.5,
-    borderColor: '#E5E7EB',
-    marginBottom: 8,
+    paddingVertical: 13,
+    borderBottomWidth: 1,
+    borderColor: t.colors.border,
+    marginBottom: 4,
   },
   allSelectLabel: {
-    fontSize: 13,
+    fontSize: 14.5,
     fontWeight: '700',
-    color: '#1F2328',
+    color: t.colors.text,
   },
   selectorList: {
-    maxHeight: 240,
+    maxHeight: 300,
   },
   selectorRowItem: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 12,
+    paddingVertical: 11,
     borderBottomWidth: 1,
-    borderBottomColor: '#F3F4F6',
+    borderBottomColor: t.colors.border,
   },
   selectorRowLeft: {
     flexDirection: 'row',
     alignItems: 'center',
+    flex: 1,
+    paddingRight: 10,
   },
   selectorColorDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    marginRight: 10,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    marginRight: 12,
+  },
+  allCategoriesTile: {
+    width: 32,
+    height: 32,
+    borderRadius: 11,
+    backgroundColor: t.colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 12,
   },
   selectorRowName: {
-    fontSize: 13,
+    fontSize: 14.5,
     fontWeight: '500',
-    color: '#1F2328',
+    color: t.colors.text,
+  },
+  selectorRowNameWithIcon: {
+    marginLeft: 12,
+  },
+  selectorRowNameActive: {
+    color: t.colors.accent,
+    fontWeight: '700',
   },
   modalApplyBtn: {
-    backgroundColor: '#1F2328',
-    height: 44,
-    borderRadius: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
     marginTop: 18,
-  },
-  modalApplyBtnText: {
-    color: '#FFFFFF',
-    fontSize: 13.5,
-    fontWeight: '700',
-  },
-  // Custom Date inputs
-  customDateBox: {
-    paddingVertical: 10,
-    rowGap: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#E5E7EB',
-    marginTop: 10,
-  },
-  customDateLabel: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#57606a',
-  },
-  customDateInput: {
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-    borderRadius: 6,
-    height: 36,
-    paddingHorizontal: 10,
-    fontSize: 12.5,
-    color: '#1F2328',
-    backgroundColor: '#F9FAFB',
-    fontWeight: '600',
   },
 });

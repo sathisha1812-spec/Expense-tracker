@@ -5,11 +5,11 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "splash": {
       "image": "./assets/splash.png",
       "resizeMode": "contain",
-      "backgroundColor": "#ffffff"
+      "backgroundColor": "#4F46E5"
     },
     "assetBundlePatterns": [
       "**/*"
@@ -20,13 +20,17 @@
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#ffffff"
+        "backgroundColor": "#5B3FE6"
       },
       "package": "com.expensetraker.sms",
       "permissions": [
         "android.permission.RECEIVE_SMS",
-        "android.permission.READ_SMS"
-      ]
+        "android.permission.READ_SMS",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.WAKE_LOCK"
+      ],
+      "allowBackup": false,
+      "icon": "./assets/icon.png"
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -35,6 +39,29 @@
       "eas": {
         "projectId": "82f61c03-1d79-44dd-a34b-a70297dc4aa8"
       }
+    },
+    "plugins": [
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow $(PRODUCT_NAME) to use Face ID to unlock the app."
+        }
+      ],
+      "./plugins/withDayNightTheme",
+      "./plugins/withDisplayCutout",
+      "./plugins/withLiveSms",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#4F46E5"
+        }
+      ],
+      "expo-secure-store"
+    ],
+    "androidStatusBar": {
+      "translucent": true,
+      "barStyle": "light-content"
     }
   }
 }
