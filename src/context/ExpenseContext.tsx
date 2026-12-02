@@ -6,6 +6,7 @@ import {
   isNonTransactionSms,
   dropPaymentReceiptDuplicates,
   reparseSmsTransaction,
+  repairJunkMerchant,
 } from '../utils/smsParser';
 import {
   getAllDeviceInboxSms,
@@ -201,7 +202,13 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         const savedMerchantRules = await secureStorage.getItem(STORAGE_KEYS.MERCHANT_RULES);
         if (savedMerchantRules) {
-          setMerchantRules(JSON.parse(savedMerchantRules));
+          const allRules: Record<string, MerchantRule> = JSON.parse(savedMerchantRules);
+          // Drop rules saved under junk names like "on" (old parser bug); they'd hit unrelated merchants
+          const goodRules = Object.fromEntries(Object.entries(allRules).filter(([key]) => isRuleableKey(key)));
+          if (Object.keys(goodRules).length !== Object.keys(allRules).length) {
+            await secureStorage.setItem(STORAGE_KEYS.MERCHANT_RULES, JSON.stringify(goodRules));
+          }
+          setMerchantRules(goodRules);
         }
 
         // Load Categories (expense and income lists are kept separately)
@@ -255,7 +262,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
             type === 'credit' ? savedIncomeList.includes(category) : !savedIncomeList.includes(category);
           let retyped = 0;
           const reparsed = nonPromo.map(tx => {
-            const next = reparseSmsTransaction(tx, categoryFits);
+            const next = repairJunkMerchant(reparseSmsTransaction(tx, categoryFits), categoryFits);
             if (next !== tx) retyped++;
             return next;
           });

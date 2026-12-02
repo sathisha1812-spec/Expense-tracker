@@ -62,6 +62,7 @@ import { showSmsPermissionHelp } from '../utils/smsPermissionHelp';
 import NameModal from '../theme/NameModal';
 import BackupSection from './BackupSection';
 import DiagnosticsSection from './DiagnosticsSection';
+import SmsTesterSection from './SmsTesterSection';
 import BankPicker from '../theme/BankPicker';
 import GradientView from '../theme/GradientView';
 import { Theme, ThemeMode, cardShadow } from '../theme/palette';
@@ -1081,6 +1082,11 @@ export default function SettingsScreen() {
       {/* Diagnostics: SMS check + shareable app log (for troubleshooting without a USB cable) */}
       <SectionCard {...card('diagnostics', 'Diagnostics', 'For troubleshooting', <Stethoscope size={20} color={iconColor} />)}>
         <DiagnosticsSection />
+      </SectionCard>
+
+      {/* SMS tester: paste SMS, see how they parse and which remembered rule applies */}
+      <SectionCard {...card('smstester', 'SMS tester', 'Test SMS formats', <Stethoscope size={20} color={iconColor} />)}>
+        <SmsTesterSection />
       </SectionCard>
 
       {/* System details */}

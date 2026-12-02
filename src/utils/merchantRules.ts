@@ -1,4 +1,5 @@
 import { MerchantRule, Transaction, TransactionType } from '../types';
+import { isNoiseMerchant } from './smsParser';
 
 export const UNKNOWN_MERCHANT = 'Unknown Merchant';
 
@@ -13,9 +14,12 @@ export const merchantKey = (name: string): string =>
 export const txMerchantKey = (tx: Pick<Transaction, 'merchant' | 'rawMerchant'>): string =>
   merchantKey(tx.rawMerchant ?? tx.merchant);
 
-/** "Unknown Merchant" etc. must never become a rule, or every unknown SMS would match it. */
+/**
+ * "Unknown Merchant" and filler words ("On", "Your", a bank name…) must never become a rule,
+ * or every SMS that parses to them would inherit one merchant's name and category.
+ */
 export const isRuleableKey = (key: string): boolean =>
-  key.length > 0 && key !== merchantKey(UNKNOWN_MERCHANT);
+  key.length > 0 && key !== merchantKey(UNKNOWN_MERCHANT) && !isNoiseMerchant(key);
 
 /**
  * Apply the user's saved merchant rule (if any) to a freshly parsed transaction.

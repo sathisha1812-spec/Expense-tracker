@@ -22,7 +22,8 @@ import {
   ChevronDown,
   X,
   Calculator,
-  Trash2
+  Trash2,
+  Plus
 } from 'lucide-react-native';
 import { useExpenses } from '../context/ExpenseContext';
 import { confirmAsync } from '../utils/confirm';
@@ -49,6 +50,7 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
     countSameMerchant,
     setTransactionExcluded,
     deleteTransaction,
+    addCategory,
   } = useExpenses();
 
   // Find active transaction
@@ -62,6 +64,8 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
   const [category, setCategory] = useState(() => transaction?.category || '');
   const [categoryPickerVisible, setCategoryPickerVisible] = useState(false);
   const [showSavedBanner, setShowSavedBanner] = useState(false);
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCategory, setNewCategory] = useState('');
 
   // Find linked account
   const linkedAccount = useMemo(() => {
@@ -72,6 +76,21 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
   const cardInfo = linkedAccount && transaction && linkedAccount.type === 'credit_card'
     ? cardNumberInfo(linkedAccount, transaction)
     : null;
+
+  // Create a category right from the picker (same list Settings edits) and pick it
+  const handleAddCategory = async () => {
+    if (!transaction) return;
+    const name = newCategory.trim().replace(/\s+/g, ' ');
+    if (!name) return;
+    const list = categoriesFor(transaction.type);
+    const existing = list.find(c => c.toLowerCase() === name.toLowerCase());
+    const formatted = existing ?? name.charAt(0).toUpperCase() + name.slice(1);
+    if (!existing) await addCategory(formatted, transaction.type);
+    setCategory(formatted);
+    setNewCategory('');
+    setAddingCategory(false);
+    setCategoryPickerVisible(false);
+  };
 
   const handleSave = async () => {
     if (!transaction) return;
@@ -401,6 +420,35 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
                   </TouchableOpacity>
                 );
               })}
+              {/* + tile at the end of the grid: add a new category without leaving this page */}
+              <TouchableOpacity
+                activeOpacity={0.8}
+                style={[styles.catItem, styles.catAddItem]}
+                onPress={() => setAddingCategory(v => !v)}
+              >
+                <View style={styles.catAddIcon}>
+                  <Plus size={20} color={t.colors.accent} />
+                </View>
+                <Text style={[styles.catItemText, { color: t.colors.accent }]} numberOfLines={1}>New</Text>
+              </TouchableOpacity>
+              {addingCategory && (
+                <View style={styles.catAddRow}>
+                  <TextInput
+                    value={newCategory}
+                    onChangeText={setNewCategory}
+                    placeholder={isDebit ? 'New expense category' : 'New income category'}
+                    placeholderTextColor={t.colors.textMuted}
+                    style={styles.catAddInput}
+                    autoFocus
+                    maxLength={30}
+                    returnKeyType="done"
+                    onSubmitEditing={handleAddCategory}
+                  />
+                  <TouchableOpacity activeOpacity={0.8} style={styles.catAddBtn} onPress={handleAddCategory}>
+                    <Text style={styles.catAddBtnText}>Add</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
             </ScrollView>
           </TouchableOpacity>
         </TouchableOpacity>
@@ -553,6 +601,29 @@ const makeStyles = (t: Theme) =>
     catItemActive: { borderColor: t.colors.accent, backgroundColor: t.colors.accentSoft },
     catItemText: { marginTop: 6, fontSize: 12.5, fontWeight: '600', color: t.colors.text },
     catItemTextActive: { color: t.colors.accent, fontWeight: '700' },
+    catAddItem: { borderStyle: 'dashed', borderColor: t.colors.accent },
+    catAddIcon: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.colors.accentSoft,
+    },
+    catAddRow: { width: '100%', flexDirection: 'row', alignItems: 'center', paddingHorizontal: 5, marginTop: 2, marginBottom: 12 },
+    catAddInput: {
+      flex: 1,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      borderRadius: t.radius.md,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      backgroundColor: t.colors.surface2,
+      color: t.colors.text,
+      fontSize: 14,
+    },
+    catAddBtn: { marginLeft: 8, paddingVertical: 11, paddingHorizontal: 18, borderRadius: t.radius.md, backgroundColor: t.colors.accent },
+    catAddBtnText: { color: '#fff', fontWeight: '700', fontSize: 14 },
     amountExcluded: {
       textDecorationLine: 'line-through',
     },

@@ -153,7 +153,8 @@ export default function AccountLedgerScreen({ accountId, onBack, onNavigate }: A
     let debits = 0;
     let credits = 0;
     monthlyTransactions.forEach(tx => {
-      if (tx.excluded && !tx.transfer) return; // switched off: not counted as expense / income
+      // switched off: not counted as expense / income (a card bill payment still shows as money in on its card)
+      if (tx.excluded && !tx.transfer && tx.category !== 'Card Payment') return;
       if (tx.type === 'debit') debits += tx.amount;
       else credits += tx.amount;
     });
@@ -530,7 +531,7 @@ export default function AccountLedgerScreen({ accountId, onBack, onNavigate }: A
         <View style={styles.actionRow}>
           <TouchableOpacity style={styles.actionBtn} activeOpacity={0.8} onPress={openEdit}>
             <Pencil size={15} color={t.colors.accent} />
-            <Text style={styles.actionText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{isCard ? 'Limit / Outstanding' : account.type === 'cash' ? 'Edit Cash' : 'Edit Balance'}</Text>
+            <Text style={styles.actionText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>{isCard ? 'Edit' : account.type === 'cash' ? 'Edit Cash' : 'Edit Balance'}</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.actionBtn, styles.actionBtnGap]}
@@ -759,7 +760,7 @@ export default function AccountLedgerScreen({ accountId, onBack, onNavigate }: A
           <View style={styles.sheet}>
             <View style={styles.sheetHandle} />
             <View style={styles.sheetHeader}>
-              <Text style={styles.sheetTitle}>{isCard ? 'Edit card' : 'Edit balance'}</Text>
+              <Text style={styles.sheetTitle}>{isCard ? 'Limit & outstanding' : 'Edit balance'}</Text>
               <IconButton size={34} onPress={() => setEditVisible(false)}>
                 <X size={17} color={t.colors.text} />
               </IconButton>

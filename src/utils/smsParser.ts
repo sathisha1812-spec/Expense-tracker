@@ -21,9 +21,12 @@ const MERCHANT_LEADS: { lead: string; credit?: boolean; debit?: boolean; stop?: 
   // ICICI UPI: "Acct XX931 debited for Rs 260.00 on 15-Nov-26; Chicken and mut credited."
   { lead: String.raw`;\s*`, debit: true, stop: String.raw`(?=\s+credited\b)` },
   // Union Bank etc.: "Dr Rs5.00 on 17-11-26 19:39 by MB 632196697052 Fv.M sha, Bal …" (channel, reference, then the payee)
-  { lead: String.raw`\bby\s+(?:MB|UPI|IMPS|NEFT|RTGS)\s+[A-Z0-9]{6,}\s+(?!(?:bal|avl|avail)\b)` },
+  // Same line only: in "by UPI 669302312809⏎On 23-11" the payee is NOT the next line's "On"
+  { lead: String.raw`\bby\s+(?:MB|UPI|IMPS|NEFT|RTGS)[ \t]+[A-Z0-9]{6,}[ \t]+(?!(?:bal|avl|avail|on)\b)` },
   // IOB etc.: "debited for payee SATHISH SO G ANBALAG for Rs. 10000.00 on 2025-07-20" (the word "payee" names who was paid)
   { lead: String.raw`\b(?:payee|beneficiary)\s*(?:name)?\s*[:\-]?\s*`, debit: true },
+  // HDFC etc.: "for NEFT Cr-DEUT0797BGL-IBM INDIA PRIVATE LIMITED-Sathish-DEUTH026334A1T6C" (IFSC, then the remitter name, then narration/UTR)
+  { lead: String.raw`\b(?:NEFT|RTGS|IMPS)\s+Cr-[A-Za-z0-9]+-`, credit: true, stop: String.raw`(?=-)` },
   { lead: String.raw`\b(?:paid|sent|transferred|transfer)\s+to\s+` },
   { lead: String.raw`\b(?:received|credited)\s+from\s+`, credit: true },
   { lead: String.raw`\bspent\s+(?:on|at)\s+(?!(?:your|a\/c|ac|account|card|hdfc|sbi|icici|axis|kotak|bank)\b)` },
@@ -41,7 +44,10 @@ const FOOTER_MERCHANT =
   /^(?:your|the|my)\s+(?:bank|branch|account|card|a\/?c)\b|\b(?:immediately|report|dispute|helpline|toll[\s-]*free|not\s+you|call|block|customer\s+care)\b/i;
 
 /** Captures that are clearly not a merchant (account words, banks, filler). */
-const NOISE_MERCHANT = /^(?:your|you|my|the|a|an|self|card|account|a\/?c|ac|acct|credit|debit|savings?|sb|current|checking|bank|cash|wallet|upi|imps|neft|rtgs|vpa|mobile|beneficiary|txn|transaction|rs\.?|inr|hdfc(?:\s+bank)?|sbi|icici(?:\s+bank)?|axis(?:\s+bank)?|kotak(?:\s+bank)?|iob|pluxee|paytm|sms|call)$/i;
+const NOISE_MERCHANT = /^(?:on|your|you|my|the|a|an|self|card|account|a\/?c|ac|acct|credit|debit|savings?|sb|current|checking|bank|cash|wallet|upi|imps|neft|rtgs|vpa|mobile|beneficiary|txn|transaction|rs\.?|inr|hdfc(?:\s+bank)?|sbi|icici(?:\s+bank)?|axis(?:\s+bank)?|kotak(?:\s+bank)?|iob|pluxee|paytm|sms|call)$/i;
+
+/** True for filler words / bank names that can never be a real merchant ("On", "Your", "HDFC"…). */
+export const isNoiseMerchant = (name: string): boolean => NOISE_MERCHANT.test(name.trim());
 
 /** Bank-fee keywords → readable merchant name when no payee is present. */
 const BANK_CHARGE_PATTERNS: { re: RegExp; name: string }[] = [
@@ -199,7 +205,7 @@ export const categorizeMerchant = (
  * "UPI Ref 4312…", "Avl Bal"). Promotions almost never do.
  */
 const HAS_ACCOUNT_REFERENCE =
-  /(?:\ba\/?c\b|\bacct\b|\baccount\b|\bcard\b|\bwallet\b)[^\n]{0,25}?(?:[x*]+\s*\d{2,}|\b(?:no\.?\s*)?\d{4}\b)|\b(?:upi\s*ref|ref\s*no|txn\s*id|utr|rrn)\b|\bavl\.?\s*bal|\bavailable\s+bal|\bacbal\b|\bvpa\b|@[a-z]{2,}\b/i;
+  /(?:\ba\/?c\b|\bacct\b|\baccount\b|\bcard\b|\bwallet\b)[^\n]{0,25}?(?:[x*]+\s*\d{2,}|\b(?:no\.?\s*)?\d{4}\b)|\b(?:upi\s*ref|ref\s*no|txn\s*id|utr|rrn)\b|\bavl\.?\s*bal|\bavailable\s+bal|\bacbal\b|\bvpa\b|\w@[a-z]{2,}\b/i;
 
 /**
  * Marketing / offer language. Checked case-insensitively against the whole SMS.
@@ -244,8 +250,17 @@ const NON_TRANSACTION_PATTERNS: RegExp[] = [
  * Updated a/c balance…"). The money already left through the bank / UPI debit SMS, so this is only a receipt.
  */
 const isRechargeReceipt = (text: string): boolean =>
-  /\brecharge\b[^.!\n]{0,80}?\b(?:is|was|has\s+been)\s+(?:successful|successfully|completed|done)\b/i.test(text) &&
+  (/\brecharge\b[^.!\n]{0,80}?\b(?:is|was|has\s+been)\s+(?:successful|successfully|completed|done)\b/i.test(text) ||
+    /\b(?:is|was|has\s+been)\s+recharged\b/i.test(text)) &&
   !/\b(?:debited|spent|withdrawn|deducted)\b/i.test(text);
+
+/**
+ * Card issuer notice that a PAST transaction was converted to EMI ("Txn of Rs.83364.00 at
+ * POLICYBAZAAR … converted to 12 months EMI"). The money already left on the original purchase's
+ * own debit SMS; this message moves no new money, so it is never a transaction by itself.
+ */
+const isEmiConversionNotice = (text: string): boolean =>
+  /\bconverted\s+to\b[^.!\n]{0,20}\bemi\b|\bemi\s+conversion\b|\bconverted\s+(?:in)?to\s+\d+\s*(?:months?|mo)\s+emi\b/i.test(text);
 
 const hasUrl = (text: string) => /\bhttps?:\/\/|\bwww\.|\b[a-z0-9-]+\.(?:in|com|me|ly|gy|io|co|app|link)\/\S+/i.test(text);
 
@@ -257,6 +272,7 @@ const hasUrl = (text: string) => /\bhttps?:\/\/|\bwww\.|\b[a-z0-9-]+\.(?:in|com|
  */
 export const isNonTransactionSms = (text: string): boolean => {
   if (isRechargeReceipt(text)) return true;
+  if (isEmiConversionNotice(text)) return true;
   if (NON_TRANSACTION_PATTERNS.some(re => re.test(stripSecurityNotice(text)))) return true;
 
   const promoHits = PROMO_PATTERNS.filter(re => re.test(text)).length;
@@ -321,18 +337,33 @@ export const isPaymentAcknowledgement = (text: string): boolean =>
   /\breceived\s+(?:your\s+)?payment\s+of\b/i.test(text) ||
   isMerchantPaymentConfirmation(text);
 
+/**
+ * Credit-card issuer confirming YOUR bill payment reached the card ("PAYMENT OF Rs. 26331.00 RECEIVED TOWARDS
+ * YOUR CREDIT CARD ENDING WITH 9052", OneCard: "We have received payment against your OneCard for Rs. 439").
+ * This is the card side of a bill payment: it lowers the card's outstanding but is neither income nor spend,
+ * and it is NOT a duplicate of the bank debit (that one is the bank account side).
+ */
+export const isCardPaymentReceived = (text: string): boolean =>
+  /\bpayment\b[^\n]{0,50}?\breceived\s+(?:towards|against|on|for)\b[^\n]{0,30}?\bcard(?!\s*(?:alert|offer))/i.test(text) ||
+  /\breceived\s+(?:your\s+)?payment\s+(?:against|towards|on)\s+(?:your\s+)?[^\n]{0,30}?card\b/i.test(text);
+
+/** The text names OneCard (its SMS usually carry no card number). */
+export const mentionsOneCard = (text: string): boolean => /\bone\s*card\b/i.test(text);
+
 /** A bank's own alert: money left the user's account / card ("Spent Rs.500 On HDFC Bank Card 9843"). */
 const BANK_DEBIT_ALERT = /\b(?:debited|spent|withdrawn|deducted)\b/i;
 
 /**
  * Merchant / insurer / biller confirmation ("your Renewal payment is confirmed! Order ID …",
- * "Payment successful for order …", "premium payment has been received"). Bank debit alerts
- * are excluded so the bank's own record is never mistaken for the receipt.
+ * "Payment successful for order …", "premium payment has been received", "AutoPay (E-mandate)
+ * Success! For Bajaj Allianz Life.. Mandate ID …"). Bank debit alerts are excluded so the
+ * bank's own record is never mistaken for the receipt.
  */
 const isMerchantPaymentConfirmation = (text: string): boolean =>
   !(BANK_DEBIT_ALERT.test(text) && HAS_ACCOUNT_REFERENCE.test(text)) &&
   (/\b(?:payment|premium|renewal)\b[^.!\n]{0,30}?\b(?:is|has\s+been|was|got)\s+(?:successfully\s+)?(?:confirmed|successful|received|completed|processed)\b/i.test(text) ||
-    /\bpayment\s+(?:confirmed|successful|received|completed)\b/i.test(text));
+    /\bpayment\s+(?:confirmed|successful|received|completed)\b/i.test(text) ||
+    /\b(?:auto\s*-?pay|e[-\s]?mandate|nach)\b[^.!\n]{0,40}?\bsuccess(?:ful)?\b/i.test(text));
 
 /** Cash taken out at an ATM ("ATM WDL", "withdrawn at ATM", "cash withdrawal"), not an ATM fee. */
 export const isAtmWithdrawal = (text: string): boolean =>
@@ -341,7 +372,7 @@ export const isAtmWithdrawal = (text: string): boolean =>
 
 /** A message must contain one of these (or a Dr/Cr marker) to be considered a transaction at all. */
 const FINANCIAL_KEYWORDS = [
-  'debited', 'credited', 'spent', 'charged', 'paid', 'payment', 'withdrawn', 'withdrawal',
+  'debited', 'credited', 'deposited', 'spent', 'charged', 'paid', 'payment', 'withdrawn', 'withdrawal',
   'received', 'refund', 'txn', 'transfer', 'transacted', 'purchase', 'sent', 'send',
   'used for', 'used at',
 ];
@@ -369,6 +400,12 @@ export const explainRejection = (body: string): string | null => {
       'Looks like a payment request, not a payment.',
       'Looks like a failed / declined transaction.',
     ][hit] ?? 'Matches a non-transaction pattern.';
+  }
+  if (isRechargeReceipt(text)) {
+    return 'Looks like a recharge confirmation receipt, not the original debit.';
+  }
+  if (isEmiConversionNotice(text)) {
+    return 'Looks like an EMI conversion notice for a past purchase, not a new transaction.';
   }
   if (isNonTransactionSms(text)) {
     const promo = PROMO_PATTERNS.filter(re => re.test(text)).length;
@@ -455,7 +492,7 @@ export const parseSMS = (body: string): Partial<Transaction> | null => {
   // 4. Extract Card/Account information (last 3-4 digits usually)
   let account = undefined;
   // Match terms like "A/C x1234", "Card ending 5678", "Acct xx902", "ending in 4321", "x4421", "A/C *8504"
-  const accountMatch = text.match(/(?:A\/C|Acct|Account|Card|ending|xx|x|no\.?\s*)\s*(?:ending\s+)?(?:in\s+)?(?:no\.?\s*)?[\s*xX-]*([0-9]{3,4})\b/i);
+  const accountMatch = text.match(/(?:A\/C|Acct|Account|Card|ending|xx|x|no\.?\s*)\s*(?:ending\s+)?(?:in\s+|with\s+)?(?:no\.?\s*)?[\s*xX-]*([0-9]{3,4})\b/i);
   if (accountMatch) {
     account = `x${accountMatch[1]}`;
   } else {
@@ -464,6 +501,21 @@ export const parseSMS = (body: string): Partial<Transaction> | null => {
     if (genericAcctMatch) {
       account = `x${genericAcctMatch[1]}`;
     }
+  }
+
+  // Card bill payment received: reduces the card's outstanding, never counted as income or expense
+  if (type === 'credit' && isCardPaymentReceived(text)) {
+    return {
+      amount,
+      currency,
+      merchant: mentionsOneCard(text) ? 'OneCard Payment' : 'Credit Card Payment',
+      category: 'Card Payment',
+      type,
+      account,
+      smsBody: text,
+      isManual: false,
+      excluded: true,
+    };
   }
 
   // 5. Extract Merchant
@@ -492,7 +544,9 @@ const RECEIPT_MATCH_WINDOW_MS = 4 * 24 * 60 * 60 * 1000;
  * A receipt with no matching debit is kept: it may be the only record of that payment.
  */
 export function dropPaymentReceiptDuplicates<T extends Transaction>(list: T[]): { kept: T[]; removed: T[] } {
-  const isReceipt = (tx: T) => !tx.isManual && !!tx.smsBody && isPaymentAcknowledgement(tx.smsBody);
+  // A card-side "payment received" credit is the only record that lowers the card's outstanding: never a duplicate
+  const isReceipt = (tx: T) =>
+    !tx.isManual && !!tx.smsBody && !isCardPaymentReceived(tx.smsBody) && isPaymentAcknowledgement(tx.smsBody);
   const debits = list.filter(tx => tx.type === 'debit' && !isReceipt(tx));
   const usedDebits = new Set<string>();
   const removed: T[] = [];
@@ -514,6 +568,32 @@ export function dropPaymentReceiptDuplicates<T extends Transaction>(list: T[]): 
   if (!removed.length) return { kept: list, removed };
   const removedIds = new Set(removed.map(tx => tx.id));
   return { kept: list.filter(tx => !removedIds.has(tx.id)), removed };
+}
+
+/**
+ * Older parser versions saved "On" (from "by UPI <ref>⏎On 23-11") as the merchant. Re-read the real
+ * merchant from the SMS. A name the user typed is kept; only the hidden original name is corrected,
+ * so merchant rules start matching the right merchant. Returns the same object when nothing changes.
+ */
+export function repairJunkMerchant<T extends Transaction>(tx: T, categoryFits: (type: TransactionType, category: string) => boolean): T {
+  if (tx.isManual || !tx.smsBody) return tx;
+  const original = tx.rawMerchant ?? tx.merchant;
+  if (!isNoiseMerchant(original)) return tx;
+
+  const merchant = extractMerchant(tx.smsBody, tx.type);
+  if (merchant === UNKNOWN_MERCHANT || isNoiseMerchant(merchant)) return tx;
+
+  const unrenamed = tx.rawMerchant === undefined;
+  const category =
+    tx.category === 'Others' || !categoryFits(tx.type, tx.category)
+      ? categorizeMerchant(merchant, tx.smsBody, tx.type)
+      : tx.category;
+  return {
+    ...tx,
+    merchant: unrenamed ? merchant : tx.merchant,
+    rawMerchant: unrenamed ? undefined : merchant,
+    category,
+  };
 }
 
 /**

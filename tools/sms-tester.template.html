@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SMS tester</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 980px; margin: 24px auto; padding: 0 16px; color: #1c1c28; background: #f6f6fa; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #666; font-size: 13px; margin-bottom: 14px; }
+  textarea { width: 100%; height: 220px; box-sizing: border-box; font: 12.5px/1.45 Consolas, monospace; padding: 10px; border: 1px solid #c8c8d4; border-radius: 8px; }
+  button { font: 600 13px system-ui; padding: 7px 14px; border: 1px solid #b9b9cc; background: #fff; border-radius: 8px; cursor: pointer; }
+  button:hover { background: #ececf8; }
+  .bar { margin: 10px 0 16px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .grid { display: grid; grid-template-columns: 1fr 300px; gap: 16px; align-items: start; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: #fff; border: 1px solid #d8d8e4; border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .card h3 { margin: 0 0 6px; font-size: 13.5px; }
+  .ok h3 { color: #1b7a3d; } .no h3 { color: #b3261e; }
+  pre.body { margin: 0 0 8px; white-space: pre-wrap; font: 11.5px/1.4 Consolas, monospace; color: #555; background: #f3f3f8; padding: 8px; border-radius: 6px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  td { padding: 2px 6px 2px 0; vertical-align: top; } td:first-child { color: #666; width: 130px; }
+  .strong td:last-child { font-weight: 700; }
+  .warn { color: #a15c00; font-size: 12.5px; margin-top: 6px; }
+  .bad { color: #b3261e; font-size: 13px; }
+  .remember { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #d8d8e4; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12.5px; }
+  input[type=text] { padding: 5px 8px; border: 1px solid #c8c8d4; border-radius: 6px; font-size: 13px; width: 150px; }
+  .rule { font-size: 12.5px; padding: 6px 0; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; gap: 6px; }
+  .rule button { padding: 2px 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>SMS tester</h1>
+<div class="sub">Runs the app's real <code>smsParser.ts</code> and <code>merchantRules.ts</code>. Separate messages with a blank line or a line of <code>---</code>. Nothing leaves this page; remembered rules are kept in this browser only.</div>
+
+<textarea id="input" placeholder="Paste SMS here..."></textarea>
+<div class="bar">
+  <button id="samples">Load sample SMS</button>
+  <button id="clear">Clear</button>
+</div>
+
+<div class="grid">
+  <div id="results"></div>
+  <div>
+    <div class="card">
+      <h3>Remembered merchants (simulated)</h3>
+      <div id="rules"></div>
+      <button id="clearRules" style="margin-top:8px">Clear all rules</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/*__BUNDLE__*/
+
+const SAMPLES = [
+`Txn Rs.120.00
+On HDFC Bank Card 9052
+At *f12o@pty
+by UPI 669302312809
+On 23-11
+Not You?
+Call 18002586161/SMS BLOCK CC 9052 to 7308080808`,
+`Amount Spent: Rs.835.7 with HDFC Bank Credit Card 9843 at BAJAJ LIFE INSURANCE on 2026-11-22:13:48:43 This transaction was completed without any additional authentication factor mandated by RBI. Not You? To Block and Reissue, please call 18002586161 or SMS BLOCK CC 9843 to 7308080808`,
+`AutoPay (E-mandate) Success!
+For Bajaj Allianz Life I..
+Txn Amt:INR835.70
+Dt:22/11/2026
+Via:HDFC Bank CC 9843
+Mandate ID: YQBKj3cPpi`,
+`Acct XX931 debited for Rs 260.00 on 15-Nov-26; Chicken and mut credited. UPI:123456789012`,
+`A/c*2535 Dr Rs5.00 on 17-11-26 19:39 by MB 632196697052 Fv.M sha, Bal Rs 1,000.00`,
+`Rs 5000.00 credited to A/c XX1234 on 20-11-26 by NEFT from ACME PVT LTD. Avl Bal Rs 20,000.00`,
+`Your OTP is 482913. Never share it with anyone.`,
+];
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const loadRules = () => { try { return JSON.parse(localStorage.getItem('smsTesterRules') || '{}'); } catch { return {}; } };
+const saveRules = r => localStorage.setItem('smsTesterRules', JSON.stringify(r));
+
+const split = s => s.split(/\r?\n\s*(?:---+)?\s*\r?\n(?=\s*\S)|\r?\n---+\r?\n/).map(x => x.trim()).filter(Boolean);
+
+function render() {
+  const rules = loadRules();
+  const msgs = split($('input').value);
+  $('results').innerHTML = msgs.map((body, i) => {
+    const parsed = parseSMS(body);
+    if (!parsed) return `<div class="card no"><h3>#${i + 1} Not a transaction</h3><pre class="body">${esc(body)}</pre><div class="bad">${esc(explainRejection(body) || 'Rejected by the parser.')}</div></div>`;
+    const key = merchantKey(parsed.merchant);
+    const ruleable = isRuleableKey(key);
+    const hit = ruleable && rules[key];
+    const fin = applyMerchantRule({ merchant: parsed.merchant, category: parsed.category, type: parsed.type }, rules);
+    const rows = [
+      ['Type', parsed.type], ['Amount', parsed.currency + ' ' + parsed.amount], ['Account', parsed.account || '-'],
+      ['Parsed merchant', parsed.merchant], ['Parsed category', parsed.category],
+      ['Remembered rule', hit ? 'Matched' : ruleable ? 'None for this merchant' : 'Not ruleable (unknown merchant)'],
+    ].map(r => `<tr><td>${r[0]}</td><td>${esc(r[1])}</td></tr>`).join('');
+    const final = `<table class="strong"><tr><td>Final merchant</td><td>${esc(fin.merchant)}</td></tr><tr><td>Final category</td><td>${esc(fin.category)}</td></tr></table>`;
+    const receipt = isPaymentAcknowledgement(body) ? '<div class="warn">Looks like a payment receipt: dropped in the app if a matching bank debit exists.</div>' : '';
+    const remember = ruleable ? `<div class="remember">Rename <b>${esc(parsed.merchant)}</b> to
+        <input type="text" id="m${i}" placeholder="merchant" value="${esc(hit ? hit.merchant || '' : '')}">
+        category <input type="text" id="c${i}" placeholder="category" value="${esc(hit ? hit.category || '' : '')}">
+        <button data-i="${i}" data-key="${esc(key)}" data-src="${esc(parsed.merchant)}" data-type="${parsed.type}" class="rem">Remember</button></div>` : '';
+    return `<div class="card ok"><h3>#${i + 1} Parsed as a transaction</h3><pre class="body">${esc(body)}</pre><table>${rows}</table>${final}${receipt}${remember}</div>`;
+  }).join('') || '<div class="sub">Paste an SMS above, or load the samples.</div>';
+
+  document.querySelectorAll('.rem').forEach(b => b.onclick = () => {
+    const i = b.dataset.i, r = loadRules();
+    const merchant = $('m' + i).value.trim(), category = $('c' + i).value.trim();
+    if (merchant || category) r[b.dataset.key] = { key: b.dataset.key, sourceMerchant: b.dataset.src, merchant: merchant || undefined, category: category || undefined, categoryType: b.dataset.type };
+    else delete r[b.dataset.key];
+    saveRules(r); render();
+  });
+
+  const list = Object.values(rules);
+  $('rules').innerHTML = list.length ? list.map(r => `<div class="rule"><span><b>${esc(r.sourceMerchant)}</b> &rarr; ${esc(r.merchant || '(same)')} / ${esc(r.category || '(same)')}</span><button data-k="${esc(r.key)}" class="del">x</button></div>`).join('') : '<div class="sub">None yet.</div>';
+  document.querySelectorAll('.del').forEach(b => b.onclick = () => { const r = loadRules(); delete r[b.dataset.k]; saveRules(r); render(); });
+}
+
+$('input').oninput = render;
+$('samples').onclick = () => { $('input').value = SAMPLES.join('\n\n---\n\n'); render(); };
+$('clear').onclick = () => { $('input').value = ''; render(); };
+$('clearRules').onclick = () => { saveRules({}); render(); };
+render();
+</script>
+</body>
+</html>

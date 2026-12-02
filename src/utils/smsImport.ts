@@ -1,5 +1,5 @@
 import { Account, MerchantRule, Transaction } from '../types';
-import { parseSMS, dropPaymentReceiptDuplicates, isAtmWithdrawal } from './smsParser';
+import { parseSMS, dropPaymentReceiptDuplicates, isAtmWithdrawal, mentionsOneCard } from './smsParser';
 import { applyMerchantRule, merchantKey, txMerchantKey } from './merchantRules';
 import type { DeviceSms } from './smsReader';
 import { findAccountByNumber } from './accounts';
@@ -177,6 +177,11 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
       // Current or an earlier (expired) card number of the same account
       accountId = findAccountByNumber(ctx.accounts, digits)?.id;
     }
+    // OneCard SMS mostly carry no card number: link to the credit card named OneCard
+    if (!accountId && mentionsOneCard(msg.body)) {
+      const oneCards = ctx.accounts.filter(a => a.type === 'credit_card' && /one\s*card/i.test(a.name));
+      if (oneCards.length === 1) accountId = oneCards[0].id;
+    }
 
     // Remembered name/category for this merchant
     const ruled = applyMerchantRule(
@@ -197,6 +202,7 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
       smsBody: parsed.smsBody || msg.body,
       isManual: false,
       date: msgDate.toISOString(),
+      ...(parsed.excluded ? { excluded: true } : {}),
     };
     // ATM withdrawal = money moved from the bank to the cash account: a transfer, not an expense
     if (tx.type === 'debit' && isAtmWithdrawal(tx.smsBody || '')) {
