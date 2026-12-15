@@ -73,6 +73,7 @@ interface ExpenseContextType {
   addTransfer: (t: { fromId: string; toId: string; amount: number; date?: string; notes?: string }) => Promise<void>;
   changeTransactionCategory: (id: string, newCategory: string, scope?: ApplyScope) => Promise<void>;
   updateTransaction: (id: string, updates: { merchant: string; notes?: string }, scope?: ApplyScope) => Promise<void>;
+  linkTransactionAccount: (id: string, accountId: string | undefined) => Promise<void>;
   /** Other transactions sharing this transaction's merchant (for "apply to N past?" prompts) */
   countSameMerchant: (id: string) => number;
   /** "Count as expense / income" switch: excluded transactions are left out of totals, charts and budgets */
@@ -378,6 +379,14 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const key = txMerchantKey(tx);
     if (!isRuleableKey(key)) return 0;
     return transactionsRef.current.filter(t => t.id !== id && txMerchantKey(t) === key).length;
+  };
+
+  // Link a transaction (e.g. an SMS with no card number) to an account, or unlink it with undefined
+  const linkTransactionAccount = async (id: string, accountId: string | undefined) => {
+    const updated = transactionsRef.current.map(tx =>
+      tx.id === id ? { ...tx, accountId } : tx
+    );
+    await saveTransactions(updated);
   };
 
   // Update a transaction (Merchant Name and Notes only)
@@ -927,6 +936,7 @@ export const ExpenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         merchantRules: Object.values(merchantRules).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
         deleteMerchantRule,
         updateTransaction,
+        linkTransactionAccount,
         updateBudget,
         addAccount,
         deleteAccount,

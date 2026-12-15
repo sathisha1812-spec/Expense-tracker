@@ -51,6 +51,7 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
     setTransactionExcluded,
     deleteTransaction,
     addCategory,
+    linkTransactionAccount,
   } = useExpenses();
 
   // Find active transaction
@@ -64,6 +65,7 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
   const [category, setCategory] = useState(() => transaction?.category || '');
   const [categoryPickerVisible, setCategoryPickerVisible] = useState(false);
   const [showSavedBanner, setShowSavedBanner] = useState(false);
+  const [accountPickerVisible, setAccountPickerVisible] = useState(false);
   const [addingCategory, setAddingCategory] = useState(false);
   const [newCategory, setNewCategory] = useState('');
 
@@ -329,7 +331,13 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
             </View>
 
             {/* Account / Card Linked */}
-            <View style={[styles.infoRow, styles.infoRowDivider]}>
+            <TouchableOpacity
+              activeOpacity={0.7}
+              style={[styles.infoRow, styles.infoRowDivider]}
+              onPress={() => setAccountPickerVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Change linked account"
+            >
               <CreditCard size={18} color={t.colors.textMuted} />
               <Text style={styles.infoLabel}>Account</Text>
               {linkedAccount ? (
@@ -340,9 +348,10 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
                   </Text>
                 </View>
               ) : (
-                <Text style={styles.infoValue}>Unlinked / Cash Spend</Text>
+                <Text style={[styles.infoValue, { color: t.colors.accent }]}>Unlinked · Tap to link</Text>
               )}
-            </View>
+              <ChevronDown size={16} color={t.colors.textMuted} />
+            </TouchableOpacity>
             {/* Made on a card that has since expired / been replaced */}
             {cardInfo?.expired && (
               <View style={styles.expiredRow}>
@@ -385,6 +394,58 @@ export default function TransactionDetailsScreen({ transactionId, onBack }: Tran
           />
         </ScrollView>
       </View>
+      <Modal
+        visible={accountPickerVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setAccountPickerVisible(false)}
+      >
+        <TouchableOpacity activeOpacity={1} style={styles.sheetBackdrop} onPress={() => setAccountPickerVisible(false)}>
+          <TouchableOpacity activeOpacity={1} style={styles.sheet} onPress={() => {}}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Link to account</Text>
+              <TouchableOpacity onPress={() => setAccountPickerVisible(false)} style={styles.sheetClose}>
+                <X size={18} color={t.colors.text} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView>
+              {accounts.map(acc => {
+                const active = acc.id === transaction.accountId;
+                return (
+                  <TouchableOpacity
+                    key={acc.id}
+                    activeOpacity={0.8}
+                    style={[styles.acctOption, active && styles.catItemActive]}
+                    onPress={async () => {
+                      setAccountPickerVisible(false);
+                      await linkTransactionAccount(transaction.id, acc.id);
+                    }}
+                  >
+                    <View style={[styles.linkedAcctDot, { backgroundColor: acc.color }]} />
+                    <Text style={styles.acctOptionText} numberOfLines={1}>
+                      {acc.name}{acc.number ? ` •${acc.number}` : ''}
+                    </Text>
+                    {active && <Check size={16} color={t.colors.accent} />}
+                  </TouchableOpacity>
+                );
+              })}
+              {!!transaction.accountId && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  style={styles.acctOption}
+                  onPress={async () => {
+                    setAccountPickerVisible(false);
+                    await linkTransactionAccount(transaction.id, undefined);
+                  }}
+                >
+                  <Text style={[styles.acctOptionText, { color: t.colors.debit }]}>Unlink account</Text>
+                </TouchableOpacity>
+              )}
+            </ScrollView>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
       <Modal
         visible={categoryPickerVisible}
         transparent
@@ -586,6 +647,18 @@ const makeStyles = (t: Theme) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
+    acctOption: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingVertical: 14,
+      paddingHorizontal: 14,
+      marginBottom: 8,
+      borderRadius: t.radius.md,
+      borderWidth: 1,
+      borderColor: t.colors.border,
+      backgroundColor: t.colors.surface2,
+    },
+    acctOptionText: { flex: 1, fontSize: 14.5, fontWeight: '600', color: t.colors.text },
     catGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -5, paddingTop: 4 },
     catItem: {
       width: '30%',

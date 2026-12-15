@@ -15,6 +15,25 @@ export function findAccountByNumber(accounts: Account[], digits: string): Accoun
   );
 }
 
+/**
+ * Account named in an SMS that quotes no card number ("Your Pluxee Card has been credited…").
+ * Matches the full account name first, then its distinctive first word (e.g. "Pluxee");
+ * only returns a result when exactly one card/wallet account matches.
+ */
+export function findAccountByNameInText(accounts: Account[], text: string): Account | undefined {
+  const body = text.toLowerCase();
+  const generic = new Set(['card', 'credit', 'debit', 'bank', 'account', 'wallet', 'my', 'the', 'cash']);
+  const candidates = accounts.filter(a => a.type !== 'cash');
+  const full = candidates.filter(a => a.name && body.includes(a.name.trim().toLowerCase()));
+  if (full.length === 1) return full[0];
+  if (full.length > 1) return undefined;
+  const byWord = candidates.filter(a => {
+    const word = a.name?.trim().toLowerCase().split(/\s+/).find(w => w.length >= 4 && !generic.has(w));
+    return !!word && new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(body);
+  });
+  return byWord.length === 1 ? byWord[0] : undefined;
+}
+
 /** Last digits a transaction's SMS quoted ("x7441" → "7441"), if any. */
 export const txCardDigits = (tx: Pick<Transaction, 'account'>): string =>
   (tx.account ?? '').replace(/\D/g, '');

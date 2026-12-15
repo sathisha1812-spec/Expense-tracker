@@ -2,7 +2,7 @@ import { Account, MerchantRule, Transaction } from '../types';
 import { parseSMS, dropPaymentReceiptDuplicates, isAtmWithdrawal, mentionsOneCard } from './smsParser';
 import { applyMerchantRule, merchantKey, txMerchantKey } from './merchantRules';
 import type { DeviceSms } from './smsReader';
-import { findAccountByNumber } from './accounts';
+import { findAccountByNumber, findAccountByNameInText } from './accounts';
 import { isPersonalNumber } from './senderFilter';
 
 /** Rough "is this a bank / card alert" check, used only for the scan report */
@@ -182,6 +182,9 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
       const oneCards = ctx.accounts.filter(a => a.type === 'credit_card' && /one\s*card/i.test(a.name));
       if (oneCards.length === 1) accountId = oneCards[0].id;
     }
+
+    // No card number in the SMS (e.g. "Your Pluxee Card has been credited"): match by account name
+    if (!accountId) accountId = findAccountByNameInText(ctx.accounts, msg.body)?.id;
 
     // Remembered name/category for this merchant
     const ruled = applyMerchantRule(

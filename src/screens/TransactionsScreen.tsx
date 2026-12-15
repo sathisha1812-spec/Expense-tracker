@@ -487,8 +487,24 @@ export default function TransactionsScreen({ onNavigate, initialFilters, onFilte
     </View>
   );
 
+  // Received / Spent tiles open the category breakdown (pie + list) for that type, like the Home page
+  const openCategoryView = (type: 'credit' | 'debit') =>
+    onNavigate?.('CategoryView', {
+      month: (period === 'month' ? startOfMonth(viewMonth) : startOfMonth(new Date())).toISOString(),
+      accountId: selectedAccountIds.length === 1 ? selectedAccountIds[0] : null,
+      type,
+      backTab: 'Transactions',
+    });
+
   const listHeader = (
     <View style={styles.summaryRow}>
+      <TouchableOpacity
+        style={styles.summaryTapWrap}
+        activeOpacity={0.75}
+        onPress={() => openCategoryView('credit')}
+        accessibilityRole="button"
+        accessibilityLabel="Open income breakdown"
+      >
       <Card style={styles.summaryTile}>
         <View style={styles.summaryLabelRow}>
           <View style={[styles.summaryIcon, { backgroundColor: t.colors.creditSoft }]}>
@@ -500,6 +516,14 @@ export default function TransactionsScreen({ onNavigate, initialFilters, onFilte
           ₹{formatINR(totalReceived)}
         </Text>
       </Card>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={styles.summaryTapWrap}
+        activeOpacity={0.75}
+        onPress={() => openCategoryView('debit')}
+        accessibilityRole="button"
+        accessibilityLabel="Open spend breakdown"
+      >
       <Card style={styles.summaryTile}>
         <View style={styles.summaryLabelRow}>
           <View style={[styles.summaryIcon, { backgroundColor: t.colors.debitSoft }]}>
@@ -511,6 +535,7 @@ export default function TransactionsScreen({ onNavigate, initialFilters, onFilte
           ₹{formatINR(totalSpent)}
         </Text>
       </Card>
+      </TouchableOpacity>
     </View>
   );
 
@@ -1259,6 +1284,9 @@ const makeStyles = (t: Theme) =>
       flexDirection: 'row',
       columnGap: 10,
       marginBottom: 2,
+    },
+    summaryTapWrap: {
+      flex: 1,
     },
     summaryTile: {
       flex: 1,
