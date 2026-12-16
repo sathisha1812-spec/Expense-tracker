@@ -81,6 +81,8 @@ export function accountFigures(account: Account, transactions: Transaction[]): A
   let credits = 0;
   for (const tx of transactions) {
     if (tx.accountId !== account.id || new Date(tx.date).getTime() <= asOf) continue;
+    // Switched off ("not counted"): leaves the balance too. Transfers and card-bill payments still move it.
+    if (tx.excluded && !tx.transfer && tx.category !== 'Card Payment') continue;
     if (tx.type === 'debit') debits += tx.amount;
     else credits += tx.amount;
   }

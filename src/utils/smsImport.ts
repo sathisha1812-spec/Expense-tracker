@@ -114,8 +114,25 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
    */
   const findSameDay = (key: string, time: number, ref: string | null) =>
     existingSameDay.get(key)?.find(e => (e.manual ? true : ref && e.ref ? ref === e.ref : Math.abs(e.time - time) <= RESEND_WINDOW_MS));
+  // One payment often triggers two alerts worded differently (e.g. IOB: "Rs.950 Credited to SB-xxx0604 AcBal…"
+  // and "Your A/C XXX0604 is credited by Rs. 950…"), which parse to different merchants. Same account digits +
+  // amount + type within a few minutes is the same payment whatever the merchant says.
+  const SAME_PAYMENT_WINDOW_MS = 10 * 60 * 1000;
+  const acctPayKey = (digits: string, amount: number, type: string) => [digits, amount, type].join('|');
+  const digitsOf = (acct?: string) => (acct ?? '').replace(/\D/g, '');
+  const existingAcctPayments = new Map<string, { time: number; ref: string | null }[]>();
+  const rememberAcctPayment = (digits: string, amount: number, type: string, time: number, ref: string | null) => {
+    if (!digits) return;
+    const key = acctPayKey(digits, amount, type);
+    const list = existingAcctPayments.get(key);
+    if (list) list.push({ time, ref });
+    else existingAcctPayments.set(key, [{ time, ref }]);
+  };
+  for (const tx of current) {
+    if (!tx.isManual && tx.smsBody) rememberAcctPayment(digitsOf(tx.account), tx.amount, tx.type, new Date(tx.date).getTime(), extractReference(tx.smsBody));
+  }
   const verdicts: SmsVerdict[] = [];
-  const trace = (msg: DeviceSms, verdict: SmsVerdict['verdict'], matchTime?: number) => {
+  const trace =(msg: DeviceSms, verdict: SmsVerdict['verdict'], matchTime?: number) => {
     if (ctx.trace) verdicts.push({ id: msg.id, sender: msg.sender, timestamp: msg.timestamp, bankLike: BANK_LIKE_SMS.test(msg.body), verdict, matchTime });
   };
 
@@ -168,6 +185,19 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
       duplicates++;
       trace(msg, 'dup-sameday', repeat.time);
       continue;
+    }
+    // Same account + amount + type moments apart, but worded differently: unless the two SMS carry
+    // different reference numbers (then they really are two payments), it's the same payment
+    const acctDigits = digitsOf(parsed.account);
+    if (acctDigits) {
+      const near = existingAcctPayments
+        .get(acctPayKey(acctDigits, parsed.amount!, parsed.type!))
+        ?.find(e => Math.abs(e.time - msgDate.getTime()) <= SAME_PAYMENT_WINDOW_MS && !(ref && e.ref && ref !== e.ref));
+      if (near) {
+        duplicates++;
+        trace(msg, 'dup-sameday', near.time);
+        continue;
+      }
     }
 
     // Link to an account by its last digits
@@ -237,6 +267,7 @@ export function importSmsMessages(messages: DeviceSms[], ctx: ImportContext): Im
     existingIds.add(id);
     existingSmsBodies.set(body, msgDate.getTime());
     rememberSameDay(sameDay, msgDate.getTime(), false, ref);
+    rememberAcctPayment(acctDigits, parsed.amount!, parsed.type!, msgDate.getTime(), ref);
     if (ref) existingRefs.set(refKey(ref, parsed.amount!, parsed.type!), msgDate.getTime());
   }
 
